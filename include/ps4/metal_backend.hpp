@@ -110,6 +110,11 @@ public:
     /// Run `fn` once the GPU has finished the work encoded so far (on a Metal
     /// completion thread), or now when no frame is open.
     void run_after_gpu(std::function<void()> fn);
+    /// Commit the work recorded so far (the frame continues in a new command
+    /// buffer), so the GPU starts it and its completion handlers will run.
+    void flush_work();
+    /// flush_work(), then wait until the GPU has finished everything committed.
+    void flush_and_wait_idle();
 
     /// Per-draw GPU allocations (vertex/constant snapshots, index and uniform
     /// buffers) live until the command buffer that uses them completes. Draw

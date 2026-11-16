@@ -850,6 +850,33 @@ void MetalBackend::set_surface_evict_hook(std::function<void(u64, void*)> hook) 
     if (m_impl) m_impl->evict_hook = std::move(hook);
 }
 
+void MetalBackend::flush_work() {
+    if (!m_impl || !m_impl->active_command_buffer || debug::capture_active()) return;
+    @autoreleasepool {
+        end_render_encoder();
+        end_compute_encoder();
+        id<MTLCommandBuffer> cb = m_impl->active_command_buffer;
+        Impl::watch_gpu_time(cb);
+        [cb commit];
+        m_impl->push_in_flight(cb);
+        m_impl->active_command_buffer = [m_impl->command_queue commandBuffer];
+        m_impl->retire_in_flight(false);
+    }
+}
+
+void MetalBackend::flush_and_wait_idle() {
+    if (!m_impl) return;
+    flush_work();
+    @autoreleasepool {
+        for (auto& f : m_impl->in_flight) {
+            id<MTLCommandBuffer> cb = f.cb;
+            if (cb.status != MTLCommandBufferStatusCompleted && cb.status != MTLCommandBufferStatusError)
+                [cb waitUntilCompleted];
+        }
+        m_impl->retire_in_flight(false);
+    }
+}
+
 void MetalBackend::run_after_gpu(std::function<void()> fn) {
     if (!fn) return;
     id<MTLCommandBuffer> cb = m_impl ? m_impl->active_command_buffer : nil;

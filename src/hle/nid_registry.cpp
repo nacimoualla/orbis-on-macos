@@ -1531,7 +1531,17 @@ static void execute_submitted_dcbs(MemoryManager& mem, u32 count, GuestAddr dcb_
                          cc.r, cc.g, cc.b, cc.a);
         }
     }
-    for (u32 i = 0; i < interrupts; ++i) deliver_gnm_eop_interrupt();
+    // The EOP interrupts fire once the GPU has finished this submit, after the
+    // labels its end-of-pipe packets write (also on completion), so a waiter
+    // woken by the interrupt sees its label. Commit the work now so it runs.
+    if (g_pm4_translator) {
+        g_pm4_translator->run_after_gpu([interrupts]() {
+            for (u32 i = 0; i < interrupts; ++i) deliver_gnm_eop_interrupt();
+        });
+        g_pm4_translator->flush_gpu_work();
+    } else {
+        for (u32 i = 0; i < interrupts; ++i) deliver_gnm_eop_interrupt();
+    }
 }
 
 // Run what the prepare-flip markers of a just-performed flip ask for.
@@ -8780,6 +8790,7 @@ void NidRegistry::register_default_libraries() {
                 if (!mem.is_valid_address(addr, bytes)) return;
                 g_pm4_translator->set_memory_manager(&mem);
                 const usize pkts = g_pm4_translator->execute_command_buffer(addr, bytes);
+                g_pm4_translator->flush_gpu_work();   // its end-of-pipe labels land on completion
                 PM4_LOG("[Gnm] DingDong vqueue %u: ran %zu packets at 0x%llx (%zu bytes)\n",
                         id, pkts, (unsigned long long)addr, bytes);
             };
