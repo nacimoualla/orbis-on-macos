@@ -207,7 +207,16 @@ struct GcnPipelineCache::Impl {
     static constexpr GuestAddr kSnapshotBase = 0x1E0000000ULL;
     static constexpr GuestSize kSnapshotSize = 256ull << 20;
     int snapshot_region{-1};   // -1 unknown, 0 unavailable, 1 ready
-    std::map<std::pair<u64, u32>, u64> snapshot_cache;
+    // base guest address -> {size, snapshot address}; a request reuses any
+    // cached snapshot that contains it.
+    std::map<u64, std::pair<u32, u64>> snapshot_cache;
+    u64 snapshot_lookup(u64 base, u32 size) const {
+        auto it = snapshot_cache.upper_bound(base);
+        if (it == snapshot_cache.begin()) return 0;
+        --it;
+        const u64 b = it->first, n = it->second.first;
+        return (base >= b && base + size <= b + n) ? it->second.second + (base - b) : 0;
+    }
     u64 snapshot_epoch{0};
     bool snapshot_region_ready() {
         if (snapshot_region < 0) {
@@ -432,9 +441,14 @@ struct GcnPipelineCache::Impl {
             return white_texture();
         }
         const u8* src = memory->to_host_ptr<u8>(td.base);
-        const u64 h = gcn::hash_memory(src, size);
         std::vector<u32> key(img.tsharp, img.tsharp + 8);
         auto it = textures.find(key);
+        // Every bind re-checks the contents: textures can be rewritten by the
+        // GPU itself (compute, copies) with nothing in the command stream to
+        // say so. Trusting a texture for a whole command buffer handed
+        // inFAMOUS Second Son stale data and ended in a guest stack-protector
+        // abort.
+        const u64 h = gcn::hash_memory(src, size);
         if (it != textures.end() && it->second.content_hash == h) {
             it->second.last_used = ++clock;
             return it->second.tex;
@@ -680,7 +694,8 @@ void GcnPipelineCache::set_metal_backend(MetalBackend* metal) noexcept {
 const GcnPipelineStats& GcnPipelineCache::stats() const noexcept { return m_impl->stats; }
 
 void GcnPipelineCache::invalidate_snapshots() noexcept {
-    if (m_impl) m_impl->snapshot_cache.clear();
+    if (!m_impl) return;
+    m_impl->snapshot_cache.clear();
 }
 
 bool GcnPipelineCache::enabled_by_env() noexcept {
@@ -876,9 +891,8 @@ bool GcnPipelineCache::encode_draw(void* render_encoder, u32 color_format, const
             const u64 base = dc.range_base[k];
             const u32 size = dc.range_size[k];
             if (size == 0) { dc.range_off[k] = 0; continue; }
-            const auto key = std::make_pair(base, size);
-            if (auto it = im.snapshot_cache.find(key); it != im.snapshot_cache.end()) {
-                dc.range_off[k] = it->second;
+            if (const u64 hit = im.snapshot_lookup(base, size)) {
+                dc.range_off[k] = hit;
                 continue;
             }
             const u64 at = im.metal->guest_snapshot_alloc(size, 16);
@@ -889,7 +903,8 @@ bool GcnPipelineCache::encode_draw(void* render_encoder, u32 color_format, const
                 im.snapshot_cache.clear();
                 im.snapshot_epoch = im.metal->command_buffer_epoch();
             }
-            im.snapshot_cache.emplace(key, at);
+            auto& slot = im.snapshot_cache[base];
+            if (size >= slot.first) slot = {size, at};
             dc.range_off[k] = at;
         }
     }

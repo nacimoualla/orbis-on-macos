@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <map>
+#include <chrono>
 #include <deque>
 #include <set>
 #include <tuple>
@@ -80,6 +81,32 @@ struct MetalBackend::Impl {
     u64 epoch{1};
 
     // Hand the open command buffer's transient memory to `cb`, just committed.
+    static bool gpu_stats_enabled() {
+        static const bool on = std::getenv("PS4_FLIP_STATS") != nullptr;
+        return on;
+    }
+    static std::atomic<int>& stat_frames() { static std::atomic<int> v{0}; return v; }
+    static std::atomic<long long>& stat_busy_us() { static std::atomic<long long> v{0}; return v; }
+    static void note_gpu_frame() {
+        static std::atomic<double> since{0};
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        stat_frames().fetch_add(1);
+        if (now - since.load() >= 1.0) {
+            std::fprintf(stderr, "[fps] gpu %d frames, %lld ms busy\n", stat_frames().exchange(0),
+                         stat_busy_us().exchange(0) / 1000);
+            since.store(now);
+        }
+    }
+
+    // Call before committing `cb`: Metal rejects handlers on a committed buffer.
+    static void watch_gpu_time(id<MTLCommandBuffer> cb) {
+        if (!gpu_stats_enabled()) return;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.GPUEndTime > done.GPUStartTime)
+                stat_busy_us().fetch_add(static_cast<long long>((done.GPUEndTime - done.GPUStartTime) * 1e6));
+        }];
+    }
+
     void push_in_flight(id<MTLCommandBuffer> cb) {
         in_flight.push_back(InFlight{cb, transient_bytes, std::move(active_chunks), std::move(active_guest)});
         in_flight_bytes += transient_bytes;
@@ -407,23 +434,12 @@ bool MetalBackend::submit_frame(bool wait_for_completion) {
                 g_last_frame_gpu_ms.store((cb.GPUEndTime - cb.GPUStartTime) * 1000.0, std::memory_order_relaxed);
             }
         }];
-        // PS4_FLIP_STATS: how busy the GPU is, once a second.
-        static const bool gpu_stats = std::getenv("PS4_FLIP_STATS") != nullptr;
-        if (gpu_stats) {
-            [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-                static std::atomic<int> s_frames{0};
-                static std::atomic<double> s_busy{0}, s_since{0};
-                const double busy = cb.GPUEndTime - cb.GPUStartTime;
-                s_frames.fetch_add(1);
-                double total = s_busy.load();
-                while (!s_busy.compare_exchange_weak(total, total + busy)) {}
-                if (cb.GPUEndTime - s_since.load() >= 1.0) {
-                    std::fprintf(stderr, "[fps] gpu %d frames, %.0f ms busy\n", s_frames.exchange(0),
-                                 s_busy.exchange(0) * 1000.0);
-                    s_since.store(cb.GPUEndTime);
-                }
-            }];
+        // PS4_FLIP_STATS: frames presented and GPU time per second (all of a
+        // frame's command buffers, including those committed early by splits).
+        if (Impl::gpu_stats_enabled()) {
+            [command_buffer addCompletedHandler:^(id<MTLCommandBuffer>) { Impl::note_gpu_frame(); }];
         }
+        Impl::watch_gpu_time(command_buffer);
         [command_buffer commit];
         m_impl->push_in_flight(command_buffer);
         m_impl->retire_in_flight(true);
@@ -542,6 +558,7 @@ void MetalBackend::split_if_needed() {
         end_render_encoder();
         end_compute_encoder();
         id<MTLCommandBuffer> cb = m_impl->active_command_buffer;
+        Impl::watch_gpu_time(cb);
         [cb commit];
         m_impl->push_in_flight(cb);
         m_impl->active_command_buffer = [m_impl->command_queue commandBuffer];
@@ -564,6 +581,7 @@ double MetalBackend::time_draw(const char* label) {
         end_render_encoder();
         end_compute_encoder();
         id<MTLCommandBuffer> cb = m_impl->active_command_buffer;
+        Impl::watch_gpu_time(cb);
         [cb commit];
         [cb waitUntilCompleted];
         const double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
