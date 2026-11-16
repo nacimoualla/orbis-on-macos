@@ -14,6 +14,8 @@
 #include <map>
 #include <chrono>
 #include <deque>
+#include <dlfcn.h>
+#include <string>
 #include <set>
 #include <tuple>
 
@@ -40,8 +42,12 @@ struct MetalBackend::Impl {
     // chains, cube maps, multi-second frames) held every per-draw buffer of
     // the stretch at once: ~60,000 Metal buffers, 3.7 GB, and the Mac swapped.
     static constexpr u64 kSplitBytes = 64ull << 20;
+    static constexpr u64 kHardSplitBytes = 256ull << 20;
     static constexpr u64 kMaxInFlightBytes = 256ull << 20;
     u64 transient_bytes{0};
+    std::map<std::string, u64> end_reasons;   // caller that ended a pass -> count (PS4_FLIP_STATS)
+    u64 passes_this_frame{0};       // render passes opened (PS4_FLIP_STATS)
+    u64 pass_bytes_this_frame{0};   // their attachment bytes
 
     // Transient upload memory (transient_alloc): large shared buffers handed
     // out in slices. The chunks the open command buffer uses travel with it
@@ -437,6 +443,17 @@ bool MetalBackend::submit_frame(bool wait_for_completion) {
         // PS4_FLIP_STATS: frames presented and GPU time per second (all of a
         // frame's command buffers, including those committed early by splits).
         if (Impl::gpu_stats_enabled()) {
+            static u64 frames = 0;
+            if ((++frames % 30) == 0)
+                std::fprintf(stderr, "[passes] frame %llu: %llu render passes, %llu MB of attachments\n",
+                             (unsigned long long)frames, (unsigned long long)m_impl->passes_this_frame,
+                             (unsigned long long)(m_impl->pass_bytes_this_frame >> 20));
+            if ((frames % 30) == 0) {
+                for (auto& [k, v] : m_impl->end_reasons) std::fprintf(stderr, "[passes]   ended by %s: %llu\n", k.c_str(), (unsigned long long)v);
+            }
+            m_impl->end_reasons.clear();
+            m_impl->passes_this_frame = 0;
+            m_impl->pass_bytes_this_frame = 0;
             [command_buffer addCompletedHandler:^(id<MTLCommandBuffer>) { Impl::note_gpu_frame(); }];
         }
         Impl::watch_gpu_time(command_buffer);
@@ -547,13 +564,16 @@ MetalBackend::TransientSlice MetalBackend::transient_alloc(u64 size, u64 align) 
 }
 
 // Commit the open command buffer and continue the frame in a new one when it
-// holds kSplitBytes of per-draw allocations. Called before a draw opens an
-// encoder, so no draw is split. Render targets keep their contents across the
-// split (they load what the previous passes stored).
-void MetalBackend::split_if_needed() {
-    if (!m_impl || !m_impl->active_command_buffer || m_impl->transient_bytes < Impl::kSplitBytes ||
-        debug::capture_active())
-        return;
+// holds kSplitBytes of per-draw allocations. Called before a draw or dispatch
+// opens an encoder, so no draw is split. Ending a render pass costs a full
+// store and reload of its attachments on a tile GPU, so while a render pass
+// would stay open the split waits until kHardSplitBytes: splitting at 64 MB
+// mid-pass ended ~40 of inFAMOUS Second Son's ~155 passes per frame.
+// `at_pass_boundary`: the caller is about to end the render pass anyway.
+void MetalBackend::split_if_needed(bool at_pass_boundary) {
+    if (!m_impl || !m_impl->active_command_buffer || debug::capture_active()) return;
+    const bool mid_pass = m_impl->active_render_encoder && !at_pass_boundary;
+    if (m_impl->transient_bytes < (mid_pass ? Impl::kHardSplitBytes : Impl::kSplitBytes)) return;
     @autoreleasepool {
         end_render_encoder();
         end_compute_encoder();
@@ -568,7 +588,20 @@ void MetalBackend::split_if_needed() {
 
 bool MetalBackend::draw_timing_enabled() noexcept {
     static const bool on = std::getenv("PS4_GPU_DRAW_TIMING") != nullptr;
-    return on;
+    if (!on) return false;
+    // PS4_GPU_DRAW_TIMING_AFTER_S / _FOR_S: only time draws in that window
+    // (seconds since the first check), e.g. once the scene of interest is up.
+    static const double after = [] {
+        const char* v = std::getenv("PS4_GPU_DRAW_TIMING_AFTER_S");
+        return v ? std::atof(v) : 0.0;
+    }();
+    static const double span = [] {
+        const char* v = std::getenv("PS4_GPU_DRAW_TIMING_FOR_S");
+        return v ? std::atof(v) : 1e12;
+    }();
+    static const auto t0 = std::chrono::steady_clock::now();
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return t >= after && t < after + span;
 }
 
 double MetalBackend::time_draw(const char* label) {
@@ -597,7 +630,7 @@ bool MetalBackend::ensure_render_encoder(bool clear, ColorRGBA color) {
     if (!is_initialized() || !m_impl->active_command_buffer || !m_impl->framebuffer) {
         return false;
     }
-    split_if_needed();
+    split_if_needed(/*at_pass_boundary=*/false);
     if (m_impl->active_compute_encoder) {
         end_compute_encoder();
     }
@@ -648,6 +681,17 @@ bool MetalBackend::ensure_render_encoder(bool clear, ColorRGBA color) {
         debug::capture_render_pass((__bridge void*)pass_desc, m_impl->color_keys.data());
         m_impl->active_render_encoder =
             [m_impl->active_command_buffer renderCommandEncoderWithDescriptor:pass_desc];
+        ++m_impl->passes_this_frame;
+        if (Impl::gpu_stats_enabled()) {
+            u64 bytes = 0;   // attachment bytes loaded or stored by this pass
+            for (u32 slot = 0; slot < 8; ++slot) {
+                id<MTLTexture> t = pass_desc.colorAttachments[slot].texture;
+                if (t) bytes += Impl::surface_bytes(static_cast<u32>(t.width), static_cast<u32>(t.height), t.pixelFormat);
+            }
+            if (id<MTLTexture> d = pass_desc.depthAttachment.texture)
+                bytes += Impl::surface_bytes(static_cast<u32>(d.width), static_cast<u32>(d.height), d.pixelFormat);
+            m_impl->pass_bytes_this_frame += bytes;
+        }
         m_impl->encoder_depth_key = m_impl->depth_key;
         m_impl->encoder_depth_buffer = Impl::DepthKey{m_impl->depth_key, pass_w, pass_h};
         m_impl->encoder_color_keys = m_impl->color_keys;
@@ -663,7 +707,7 @@ bool MetalBackend::ensure_compute_encoder() {
     if (!is_initialized() || !m_impl->active_command_buffer) {
         return false;
     }
-    split_if_needed();
+    split_if_needed(/*at_pass_boundary=*/true);   // a dispatch ends the render pass anyway
     if (m_impl->active_render_encoder) {
         end_render_encoder();
     }
@@ -923,6 +967,13 @@ bool MetalBackend::read_color_pixel(u64 key, u32 x, u32 y, u8& out_r, u8& out_g,
 }
 
 void MetalBackend::end_render_encoder() {
+    // PS4_FLIP_STATS: count what ends render passes (each one stores and later
+    // reloads its attachments on a tile GPU).
+    if (m_impl && m_impl->active_render_encoder && Impl::gpu_stats_enabled()) {
+        Dl_info info{};
+        const char* who = dladdr(__builtin_return_address(0), &info) && info.dli_sname ? info.dli_sname : "?";
+        ++m_impl->end_reasons[who];
+    }
     if (m_impl && m_impl->active_render_encoder) {
         [m_impl->active_render_encoder endEncoding];
         m_impl->active_render_encoder = nil;

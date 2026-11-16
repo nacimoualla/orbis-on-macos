@@ -180,7 +180,7 @@ public:
     [[nodiscard]] void* raw_framebuffer() const noexcept;
 
 private:
-    void split_if_needed();
+    void split_if_needed(bool at_pass_boundary);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };
