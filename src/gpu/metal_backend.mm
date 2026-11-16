@@ -41,18 +41,52 @@ struct MetalBackend::Impl {
     static constexpr u64 kSplitBytes = 64ull << 20;
     static constexpr u64 kMaxInFlightBytes = 256ull << 20;
     u64 transient_bytes{0};
-    std::deque<std::pair<id<MTLCommandBuffer>, u64>> in_flight;
+
+    // Transient upload memory (transient_alloc): large shared buffers handed
+    // out in slices. The chunks the open command buffer uses travel with it
+    // when it is committed and come back to `free_chunks` once the GPU has
+    // finished it. Per-draw snapshots used to be a std::vector copy plus a
+    // newBufferWithBytes copy each: three passes over the data and a fresh
+    // allocation per draw, ~80% of the guest render thread in inFAMOUS.
+    struct Chunk {
+        id<MTLBuffer> buf{nil};
+        u64 size{0};
+        u64 used{0};
+    };
+    static constexpr u64 kChunkBytes = 32ull << 20;
+    static constexpr usize kMaxFreeChunks = 8;
+    std::vector<Chunk> active_chunks;
+    std::vector<Chunk> free_chunks;
+
+    struct InFlight {
+        id<MTLCommandBuffer> cb{nil};
+        u64 bytes{0};
+        std::vector<Chunk> chunks;
+    };
+    std::deque<InFlight> in_flight;
     u64 in_flight_bytes{0};
+
+    // Hand the open command buffer's transient memory to `cb`, just committed.
+    void push_in_flight(id<MTLCommandBuffer> cb) {
+        in_flight.push_back(InFlight{cb, transient_bytes, std::move(active_chunks)});
+        in_flight_bytes += transient_bytes;
+        transient_bytes = 0;
+        active_chunks.clear();
+    }
 
     void retire_in_flight(bool wait_for_budget) {
         while (!in_flight.empty()) {
-            id<MTLCommandBuffer> cb = in_flight.front().first;
+            id<MTLCommandBuffer> cb = in_flight.front().cb;
             const bool done = cb.status == MTLCommandBufferStatusCompleted || cb.status == MTLCommandBufferStatusError;
             if (!done) {
                 if (!wait_for_budget || in_flight_bytes <= kMaxInFlightBytes) break;
                 [cb waitUntilCompleted];
             }
-            in_flight_bytes -= in_flight.front().second;
+            in_flight_bytes -= in_flight.front().bytes;
+            for (Chunk& c : in_flight.front().chunks) {
+                c.used = 0;
+                if (free_chunks.size() < kMaxFreeChunks && c.size == kChunkBytes) free_chunks.push_back(c);
+            }
             in_flight.pop_front();
         }
     }
@@ -372,9 +406,7 @@ bool MetalBackend::submit_frame(bool wait_for_completion) {
             }];
         }
         [command_buffer commit];
-        m_impl->in_flight.emplace_back(command_buffer, m_impl->transient_bytes);
-        m_impl->in_flight_bytes += m_impl->transient_bytes;
-        m_impl->transient_bytes = 0;
+        m_impl->push_in_flight(command_buffer);
         m_impl->retire_in_flight(true);
         if (wait_for_completion) {
             [command_buffer waitUntilCompleted];
@@ -408,6 +440,42 @@ void MetalBackend::note_transient_bytes(u64 bytes) noexcept {
     if (m_impl) m_impl->transient_bytes += bytes;
 }
 
+MetalBackend::TransientSlice MetalBackend::transient_alloc(u64 size, u64 align) {
+    TransientSlice out;
+    if (!m_impl || !m_impl->device) return out;
+    if (size == 0) size = 16;
+    if (align < 16) align = 16;
+    Impl& im = *m_impl;
+    if (!im.active_chunks.empty()) {
+        Impl::Chunk& c = im.active_chunks.back();
+        const u64 off = (c.used + align - 1) & ~(align - 1);
+        if (off + size <= c.size) {
+            c.used = off + size;
+            im.transient_bytes += size;
+            out.buffer = (__bridge void*)c.buf;
+            out.offset = off;
+            out.ptr = static_cast<u8*>(c.buf.contents) + off;
+            return out;
+        }
+    }
+    Impl::Chunk c;
+    if (size <= Impl::kChunkBytes && !im.free_chunks.empty()) {
+        c = im.free_chunks.back();
+        im.free_chunks.pop_back();
+    } else {
+        c.size = size <= Impl::kChunkBytes ? Impl::kChunkBytes : ((size + 16383) & ~u64{16383});
+        c.buf = [im.device newBufferWithLength:c.size options:MTLResourceStorageModeShared];
+        if (!c.buf) return out;
+    }
+    c.used = size;
+    im.active_chunks.push_back(c);
+    im.transient_bytes += size;
+    out.buffer = (__bridge void*)c.buf;
+    out.offset = 0;
+    out.ptr = static_cast<u8*>(c.buf.contents);
+    return out;
+}
+
 // Commit the open command buffer and continue the frame in a new one when it
 // holds kSplitBytes of per-draw allocations. Called before a draw opens an
 // encoder, so no draw is split. Render targets keep their contents across the
@@ -421,9 +489,7 @@ void MetalBackend::split_if_needed() {
         end_compute_encoder();
         id<MTLCommandBuffer> cb = m_impl->active_command_buffer;
         [cb commit];
-        m_impl->in_flight.emplace_back(cb, m_impl->transient_bytes);
-        m_impl->in_flight_bytes += m_impl->transient_bytes;
-        m_impl->transient_bytes = 0;
+        m_impl->push_in_flight(cb);
         m_impl->active_command_buffer = [m_impl->command_queue commandBuffer];
         m_impl->retire_in_flight(true);
     }
@@ -448,7 +514,8 @@ double MetalBackend::time_draw(const char* label) {
         [cb waitUntilCompleted];
         const double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         if (ms >= threshold_ms) std::fprintf(stderr, "[gpu-draw] %.1f ms  %s\n", ms, label);
-        m_impl->transient_bytes = 0;
+        m_impl->push_in_flight(cb);
+        m_impl->retire_in_flight(false);
         m_impl->active_command_buffer = [m_impl->command_queue commandBuffer];
         return ms;
     }

@@ -811,27 +811,47 @@ bool GcnPipelineCache::encode_draw(void* render_encoder, u32 color_format, const
         return fail("too many ranges");
     }
 
+    // The draw reads a snapshot of the guest memory ranges it uses, taken
+    // now: the guest may rewrite them before the GPU runs the draw. Lay the
+    // ranges out, then copy each straight into transient GPU memory (one copy;
+    // no staging vector, no per-draw buffer allocation).
     gcn::DrawConsts dc{};
-    std::vector<u8> arena;
+    usize arena_size = 0;
     for (usize k = 0; k < ranges.size(); ++k) {
         gcn::MemRange r = ranges[k];
         // Clamp to mapped guest memory.
         while (r.size > 0 && !im.memory->is_valid_address(r.addr, r.size)) r.size /= 2;
-        const usize off = (arena.size() + 15) & ~usize(15);
-        arena.resize(off + r.size);
-        if (r.size) im.memory->read_bytes(r.addr, arena.data() + off, r.size);
+        const usize off = (arena_size + 15) & ~usize(15);
+        arena_size = off + r.size;
         dc.range_base[k] = r.addr;
         dc.range_size[k] = r.size;
         dc.range_off[k] = static_cast<u32>(off);
     }
     dc.range_count = static_cast<u32>(ranges.size());
+    if (arena_size == 0) arena_size = 16;
+    std::vector<u8> arena_fallback;   // only without a Metal backend
+    u8* arena = nullptr;
+    void* arena_buffer = nullptr;
+    u64 arena_offset = 0;
+    if (im.metal) {
+        const MetalBackend::TransientSlice slice = im.metal->transient_alloc(arena_size, 256);
+        if (!slice.ptr) return fail("arena allocation");
+        arena = slice.ptr;
+        arena_buffer = slice.buffer;
+        arena_offset = slice.offset;
+    } else {
+        arena_fallback.assign(arena_size, 0);
+        arena = arena_fallback.data();
+    }
+    for (u32 k = 0; k < dc.range_count; ++k)
+        if (dc.range_size[k]) im.memory->read_bytes(dc.range_base[k], arena + dc.range_off[k], dc.range_size[k]);
     if (std::getenv("PS4_GCN_TRACE")) {
         for (u32 k = 0; k < dc.range_count; ++k) {
             std::fprintf(stderr, "[GCN trace] range %u: 0x%llx +%u:", k, (unsigned long long)dc.range_base[k],
                          dc.range_size[k]);
             for (u32 o = 0; o + 4 <= std::min<u32>(dc.range_size[k], 600); o += 4) {
                 float f;
-                std::memcpy(&f, arena.data() + dc.range_off[k] + o, 4);
+                std::memcpy(&f, arena + dc.range_off[k] + o, 4);
                 u32 x;
                 std::memcpy(&x, &f, 4);
                 if (dc.range_size[k] <= 64) std::fprintf(stderr, " %08x", x);
@@ -844,15 +864,30 @@ bool GcnPipelineCache::encode_draw(void* render_encoder, u32 color_format, const
     dc.flags = rs.viewport.flip_y ? gcn::kDrawFlipY : 0;
     std::memcpy(dc.vs_user, req.vs_user, sizeof(dc.vs_user));
     std::memcpy(dc.ps_user, req.ps_user, sizeof(dc.ps_user));
-    if (arena.empty()) arena.resize(16);
 
     @autoreleasepool {
         id<MTLRenderCommandEncoder> enc = (__bridge id<MTLRenderCommandEncoder>)render_encoder;
-        id<MTLBuffer> mem = [im.device newBufferWithBytes:arena.data() length:arena.size()
-                                                  options:MTLResourceStorageModeShared];
+        id<MTLBuffer> mem = arena_buffer ? (__bridge id<MTLBuffer>)arena_buffer
+                                         : [im.device newBufferWithBytes:arena length:arena_size
+                                                                 options:MTLResourceStorageModeShared];
         if (!mem) return fail("arena allocation");
 
+        // Index data goes through the same transient memory.
+        auto upload = [&](const void* data, usize n, __strong id<MTLBuffer>& buf, NSUInteger& off) -> bool {
+            if (im.metal) {
+                const MetalBackend::TransientSlice sl = im.metal->transient_alloc(n, 256);
+                if (!sl.ptr) return false;
+                std::memcpy(sl.ptr, data, n);
+                buf = (__bridge id<MTLBuffer>)sl.buffer;
+                off = static_cast<NSUInteger>(sl.offset);
+                return true;
+            }
+            buf = [im.device newBufferWithBytes:data length:n options:MTLResourceStorageModeShared];
+            off = 0;
+            return buf != nil;
+        };
         id<MTLBuffer> idx_buf = nil;
+        NSUInteger idx_off = 0;
         u32 index_count = req.count;
         if (req.indexed) {
             const usize isz = static_cast<usize>(req.count) * (req.index32 ? 4 : 2);
@@ -871,18 +906,10 @@ bool GcnPipelineCache::encode_draw(void* render_encoder, u32 color_format, const
                 }
                 if (exp.empty()) return fail("empty quad list");
                 index_count = static_cast<u32>(exp.size());
-                idx_buf = [im.device newBufferWithBytes:exp.data() length:exp.size() * 4
-                                                options:MTLResourceStorageModeShared];
+                if (!upload(exp.data(), exp.size() * 4, idx_buf, idx_off)) return fail("index allocation");
             } else {
-                idx_buf = [im.device newBufferWithBytes:src length:isz options:MTLResourceStorageModeShared];
+                if (!upload(src, isz, idx_buf, idx_off)) return fail("index allocation");
             }
-            if (!idx_buf) return fail("index allocation");
-        }
-        // Each Metal buffer occupies whole 16 KB pages until the command
-        // buffer that uses it completes.
-        if (im.metal) {
-            auto pages = [](NSUInteger n) { return (static_cast<u64>(n) + 16383) & ~u64{16383}; };
-            im.metal->note_transient_bytes(pages(mem.length) + (idx_buf ? pages(idx_buf.length) : 0));
         }
 
         [enc setRenderPipelineState:pe.pso];
@@ -902,9 +929,9 @@ bool GcnPipelineCache::encode_draw(void* render_encoder, u32 color_format, const
             const RenderScissor& sc = rs.scissor;
             [enc setScissorRect:MTLScissorRect{sc.x, sc.y, sc.width, sc.height}];
         }
-        [enc setVertexBuffer:mem offset:0 atIndex:gcn::binding::kMemBuffer];
+        [enc setVertexBuffer:mem offset:static_cast<NSUInteger>(arena_offset) atIndex:gcn::binding::kMemBuffer];
         [enc setVertexBytes:&dc length:sizeof(dc) atIndex:gcn::binding::kDrawConsts];
-        [enc setFragmentBuffer:mem offset:0 atIndex:gcn::binding::kMemBuffer];
+        [enc setFragmentBuffer:mem offset:static_cast<NSUInteger>(arena_offset) atIndex:gcn::binding::kMemBuffer];
         [enc setFragmentBytes:&dc length:sizeof(dc) atIndex:gcn::binding::kDrawConsts];
         auto bind_uniform_loads = [](const std::vector<u32>& t, auto&& set) {
             static const u32 kEmpty = 0;
@@ -937,7 +964,7 @@ bool GcnPipelineCache::encode_draw(void* render_encoder, u32 color_format, const
                             indexCount:index_count
                              indexType:(req.index32 || indexed_quads) ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
                            indexBuffer:idx_buf
-                     indexBufferOffset:0
+                     indexBufferOffset:idx_off
                          instanceCount:instances
                             baseVertex:req.base_vertex
                           baseInstance:0];
@@ -956,7 +983,7 @@ bool GcnPipelineCache::encode_draw(void* render_encoder, u32 color_format, const
         std::snprintf(label, sizeof(label),
                       "VS#%016llx PS#%016llx count=%u instances=%u indexed=%d prim=%u ranges=%zu arena=%zuKB fb=%ux%u",
                       (unsigned long long)vs.hash, (unsigned long long)ps.hash, req.count, std::max<u32>(1, req.instances),
-                      req.indexed ? 1 : 0, static_cast<u32>(req.prim), ranges.size(), arena.size() >> 10,
+                      req.indexed ? 1 : 0, static_cast<u32>(req.prim), ranges.size(), arena_size >> 10,
                       req.fb_width, req.fb_height);
         std::string full = label;
         char w[16];
@@ -991,8 +1018,8 @@ bool GcnPipelineCache::encode_draw(void* render_encoder, u32 color_format, const
         const char* dd = std::getenv("PS4_GPU_DRAW_DUMP");
         if (dd && *dd && ms >= 100.0 && dumped < 2) {
             const std::string base = std::string(dd) + "/draw" + std::to_string(dumped++);
-            std::ofstream(base + ".arena", std::ios::binary).write(reinterpret_cast<const char*>(arena.data()),
-                                                                   static_cast<std::streamsize>(arena.size()));
+            std::ofstream(base + ".arena", std::ios::binary).write(reinterpret_cast<const char*>(arena),
+                                                                   static_cast<std::streamsize>(arena_size));
             std::ofstream t(base + ".txt");
             t << full << "\n";
             for (u32 k = 0; k < dc.range_count; ++k)
