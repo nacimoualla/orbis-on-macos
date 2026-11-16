@@ -202,6 +202,26 @@ struct GcnPipelineCache::Impl {
     std::map<PipeKey, PipeEntry> pipes;
     id<MTLBuffer> probe_buffer{nil};
 
+    // Draw snapshots in guest memory (see encode_draw): the reserved region
+    // and the per-command-buffer cache of ranges already copied.
+    static constexpr GuestAddr kSnapshotBase = 0x1E0000000ULL;
+    static constexpr GuestSize kSnapshotSize = 256ull << 20;
+    int snapshot_region{-1};   // -1 unknown, 0 unavailable, 1 ready
+    std::map<std::pair<u64, u32>, u64> snapshot_cache;
+    u64 snapshot_epoch{0};
+    bool snapshot_region_ready() {
+        if (snapshot_region < 0) {
+            id<MTLBuffer> g = guest_memory_buffer();
+            snapshot_region = (metal && memory && g && memory->is_valid_address(kSnapshotBase, kSnapshotSize) &&
+                               g.length >= kSnapshotBase + kSnapshotSize)
+                                  ? 1 : 0;
+            if (snapshot_region) metal->set_guest_snapshot_region(kSnapshotBase, kSnapshotSize);
+            std::fprintf(stderr, "[GCN] draw snapshots %s\n",
+                         snapshot_region ? "in guest memory (shared per command buffer)" : "per draw");
+        }
+        return snapshot_region == 1;
+    }
+
     struct ComputeKey {
         u64 cs_hash{0};
         u32 threads_x{0};
@@ -659,6 +679,10 @@ void GcnPipelineCache::set_metal_backend(MetalBackend* metal) noexcept {
 
 const GcnPipelineStats& GcnPipelineCache::stats() const noexcept { return m_impl->stats; }
 
+void GcnPipelineCache::invalidate_snapshots() noexcept {
+    if (m_impl) m_impl->snapshot_cache.clear();
+}
+
 bool GcnPipelineCache::enabled_by_env() noexcept {
     const char* e = std::getenv("PS4_GCN_SHADERS");
     return !(e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N'));
@@ -812,46 +836,91 @@ bool GcnPipelineCache::encode_draw(void* render_encoder, u32 color_format, const
     }
 
     // The draw reads a snapshot of the guest memory ranges it uses, taken
-    // now: the guest may rewrite them before the GPU runs the draw. Lay the
-    // ranges out, then copy each straight into transient GPU memory (one copy;
-    // no staging vector, no per-draw buffer allocation).
+    // now: the guest may rewrite them before the GPU runs the draw.
+    //
+    // Preferred path: the whole of guest memory is bound as one buffer, and
+    // each range's snapshot is a copy in the reserved snapshot region of guest
+    // address space. A range already copied for this command buffer is
+    // reused: draws re-read the same large buffers (vertex pools, light-probe
+    // meshes), and over 99% of the bytes copied per frame in inFAMOUS Second
+    // Son were repeats. The cache is dropped when the command buffer is
+    // committed and when the command stream itself writes guest memory
+    // (invalidate_snapshots).
+    //
+    // Fallback (region unavailable or full, no Metal backend): one contiguous
+    // per-draw copy in transient GPU memory.
     gcn::DrawConsts dc{};
-    usize arena_size = 0;
     for (usize k = 0; k < ranges.size(); ++k) {
         gcn::MemRange r = ranges[k];
         // Clamp to mapped guest memory.
         while (r.size > 0 && !im.memory->is_valid_address(r.addr, r.size)) r.size /= 2;
-        const usize off = (arena_size + 15) & ~usize(15);
-        arena_size = off + r.size;
         dc.range_base[k] = r.addr;
         dc.range_size[k] = r.size;
-        dc.range_off[k] = static_cast<u32>(off);
     }
     dc.range_count = static_cast<u32>(ranges.size());
-    if (arena_size == 0) arena_size = 16;
+
+    u8* arena = nullptr;              // contiguous copy (fallback path only)
+    usize arena_size = 0;
     std::vector<u8> arena_fallback;   // only without a Metal backend
-    u8* arena = nullptr;
     void* arena_buffer = nullptr;
     u64 arena_offset = 0;
-    if (im.metal) {
-        const MetalBackend::TransientSlice slice = im.metal->transient_alloc(arena_size, 256);
-        if (!slice.ptr) return fail("arena allocation");
-        arena = slice.ptr;
-        arena_buffer = slice.buffer;
-        arena_offset = slice.offset;
-    } else {
-        arena_fallback.assign(arena_size, 0);
-        arena = arena_fallback.data();
+    bool in_guest = false;
+    if (im.metal && im.snapshot_region_ready()) {
+        in_guest = true;
+        const u64 epoch = im.metal->command_buffer_epoch();
+        if (epoch != im.snapshot_epoch) {
+            im.snapshot_cache.clear();
+            im.snapshot_epoch = epoch;
+        }
+        for (u32 k = 0; k < dc.range_count && in_guest; ++k) {
+            const u64 base = dc.range_base[k];
+            const u32 size = dc.range_size[k];
+            if (size == 0) { dc.range_off[k] = 0; continue; }
+            const auto key = std::make_pair(base, size);
+            if (auto it = im.snapshot_cache.find(key); it != im.snapshot_cache.end()) {
+                dc.range_off[k] = it->second;
+                continue;
+            }
+            const u64 at = im.metal->guest_snapshot_alloc(size, 16);
+            if (at == 0) { in_guest = false; break; }
+            std::memcpy(im.memory->to_host_ptr<u8>(at), im.memory->to_host_ptr<u8>(base), size);
+            // The allocation above may have committed work and changed epoch.
+            if (im.metal->command_buffer_epoch() != im.snapshot_epoch) {
+                im.snapshot_cache.clear();
+                im.snapshot_epoch = im.metal->command_buffer_epoch();
+            }
+            im.snapshot_cache.emplace(key, at);
+            dc.range_off[k] = at;
+        }
     }
-    for (u32 k = 0; k < dc.range_count; ++k)
-        if (dc.range_size[k]) im.memory->read_bytes(dc.range_base[k], arena + dc.range_off[k], dc.range_size[k]);
+    if (!in_guest) {
+        for (u32 k = 0; k < dc.range_count; ++k) {
+            const usize off = (arena_size + 15) & ~usize(15);
+            arena_size = off + dc.range_size[k];
+            dc.range_off[k] = off;
+        }
+        if (arena_size == 0) arena_size = 16;
+        if (im.metal) {
+            const MetalBackend::TransientSlice slice = im.metal->transient_alloc(arena_size, 256);
+            if (!slice.ptr) return fail("arena allocation");
+            arena = slice.ptr;
+            arena_buffer = slice.buffer;
+            arena_offset = slice.offset;
+        } else {
+            arena_fallback.assign(arena_size, 0);
+            arena = arena_fallback.data();
+        }
+        for (u32 k = 0; k < dc.range_count; ++k)
+            if (dc.range_size[k]) im.memory->read_bytes(dc.range_base[k], arena + dc.range_off[k], dc.range_size[k]);
+    }
     if (std::getenv("PS4_GCN_TRACE")) {
+        const u8* view = in_guest ? im.memory->to_host_ptr<u8>(0) : arena;
         for (u32 k = 0; k < dc.range_count; ++k) {
             std::fprintf(stderr, "[GCN trace] range %u: 0x%llx +%u:", k, (unsigned long long)dc.range_base[k],
                          dc.range_size[k]);
             for (u32 o = 0; o + 4 <= std::min<u32>(dc.range_size[k], 600); o += 4) {
                 float f;
-                std::memcpy(&f, arena + dc.range_off[k] + o, 4);
+                std::memcpy(&f, view + dc.range_off[k] + o, 4);
                 u32 x;
                 std::memcpy(&x, &f, 4);
                 if (dc.range_size[k] <= 64) std::fprintf(stderr, " %08x", x);
@@ -867,9 +936,10 @@ bool GcnPipelineCache::encode_draw(void* render_encoder, u32 color_format, const
 
     @autoreleasepool {
         id<MTLRenderCommandEncoder> enc = (__bridge id<MTLRenderCommandEncoder>)render_encoder;
-        id<MTLBuffer> mem = arena_buffer ? (__bridge id<MTLBuffer>)arena_buffer
-                                         : [im.device newBufferWithBytes:arena length:arena_size
-                                                                 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> mem = in_guest       ? im.guest_memory_buffer()
+                            : arena_buffer ? (__bridge id<MTLBuffer>)arena_buffer
+                                           : [im.device newBufferWithBytes:arena length:arena_size
+                                                                   options:MTLResourceStorageModeShared];
         if (!mem) return fail("arena allocation");
 
         // Index data goes through the same transient memory.
@@ -1016,7 +1086,7 @@ bool GcnPipelineCache::encode_draw(void* render_encoder, u32 color_format, const
         // (snapshot of guest memory, its range table, user SGPRs) to replay it.
         static int dumped = 0;
         const char* dd = std::getenv("PS4_GPU_DRAW_DUMP");
-        if (dd && *dd && ms >= 100.0 && dumped < 2) {
+        if (dd && *dd && ms >= 100.0 && dumped < 2 && arena) {
             const std::string base = std::string(dd) + "/draw" + std::to_string(dumped++);
             std::ofstream(base + ".arena", std::ios::binary).write(reinterpret_cast<const char*>(arena),
                                                                    static_cast<std::streamsize>(arena_size));

@@ -58,20 +58,35 @@ struct MetalBackend::Impl {
     std::vector<Chunk> active_chunks;
     std::vector<Chunk> free_chunks;
 
+    // Guest snapshot region (guest_snapshot_alloc): a reserved range of guest
+    // address space, in kChunkBytes chunks with the same lifetime rules.
+    struct GuestChunk {
+        u64 base{0};
+        u64 used{0};
+    };
+    std::vector<GuestChunk> active_guest;
+    std::vector<GuestChunk> free_guest;
+
     struct InFlight {
         id<MTLCommandBuffer> cb{nil};
         u64 bytes{0};
         std::vector<Chunk> chunks;
+        std::vector<GuestChunk> guest_chunks;
     };
     std::deque<InFlight> in_flight;
     u64 in_flight_bytes{0};
+    // Bumped whenever the open command buffer is committed: snapshots taken
+    // for an earlier epoch may be recycled once the GPU finishes them.
+    u64 epoch{1};
 
     // Hand the open command buffer's transient memory to `cb`, just committed.
     void push_in_flight(id<MTLCommandBuffer> cb) {
-        in_flight.push_back(InFlight{cb, transient_bytes, std::move(active_chunks)});
+        in_flight.push_back(InFlight{cb, transient_bytes, std::move(active_chunks), std::move(active_guest)});
         in_flight_bytes += transient_bytes;
         transient_bytes = 0;
         active_chunks.clear();
+        active_guest.clear();
+        ++epoch;
     }
 
     void retire_in_flight(bool wait_for_budget) {
@@ -86,6 +101,10 @@ struct MetalBackend::Impl {
             for (Chunk& c : in_flight.front().chunks) {
                 c.used = 0;
                 if (free_chunks.size() < kMaxFreeChunks && c.size == kChunkBytes) free_chunks.push_back(c);
+            }
+            for (GuestChunk& g : in_flight.front().guest_chunks) {
+                g.used = 0;
+                free_guest.push_back(g);
             }
             in_flight.pop_front();
         }
@@ -438,6 +457,41 @@ bool MetalBackend::submit_frame(bool wait_for_completion) {
 
 void MetalBackend::note_transient_bytes(u64 bytes) noexcept {
     if (m_impl) m_impl->transient_bytes += bytes;
+}
+
+void MetalBackend::set_guest_snapshot_region(u64 base, u64 size) {
+    if (!m_impl || !m_impl->free_guest.empty() || !m_impl->active_guest.empty()) return;
+    for (u64 at = base; at + Impl::kChunkBytes <= base + size; at += Impl::kChunkBytes)
+        m_impl->free_guest.push_back(Impl::GuestChunk{at, 0});
+}
+
+u64 MetalBackend::command_buffer_epoch() const noexcept { return m_impl ? m_impl->epoch : 0; }
+
+u64 MetalBackend::guest_snapshot_alloc(u64 size, u64 align) {
+    if (!m_impl || size == 0 || size > Impl::kChunkBytes) return 0;
+    Impl& im = *m_impl;
+    if (align < 16) align = 16;
+    if (!im.active_guest.empty()) {
+        Impl::GuestChunk& g = im.active_guest.back();
+        const u64 off = (g.used + align - 1) & ~(align - 1);
+        if (off + size <= Impl::kChunkBytes) {
+            g.used = off + size;
+            im.transient_bytes += size;
+            return g.base + off;
+        }
+    }
+    // A fresh chunk: free now, or once the oldest committed work finishes.
+    while (im.free_guest.empty() && !im.in_flight.empty()) {
+        [im.in_flight.front().cb waitUntilCompleted];
+        im.retire_in_flight(false);
+    }
+    if (im.free_guest.empty()) return 0;
+    Impl::GuestChunk g = im.free_guest.back();
+    im.free_guest.pop_back();
+    g.used = size;
+    im.active_guest.push_back(g);
+    im.transient_bytes += size;
+    return g.base;
 }
 
 MetalBackend::TransientSlice MetalBackend::transient_alloc(u64 size, u64 align) {

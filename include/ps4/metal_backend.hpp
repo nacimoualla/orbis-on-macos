@@ -128,6 +128,15 @@ public:
     };
     TransientSlice transient_alloc(u64 size, u64 align = 256);
 
+    /// Reserve [base, base+size) of guest address space for draw snapshots
+    /// (guest_snapshot_alloc). Must be memory the guest never uses.
+    void set_guest_snapshot_region(u64 base, u64 size);
+    /// A guest address in the snapshot region valid until the command buffer
+    /// recording the current draw completes; 0 when none is available.
+    u64 guest_snapshot_alloc(u64 size, u64 align = 16);
+    /// Changes whenever the open command buffer is committed.
+    [[nodiscard]] u64 command_buffer_epoch() const noexcept;
+
     /// PS4_GPU_DRAW_TIMING=1: submit the draw just encoded on its own, wait
     /// for it, and log it with `label` if the GPU took longer than
     /// PS4_GPU_DRAW_TIMING_MS (default 20). Slow; for finding expensive draws.

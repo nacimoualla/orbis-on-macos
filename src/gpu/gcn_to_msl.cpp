@@ -40,8 +40,8 @@ using namespace metal;
 
 struct GcnDrawConsts {
     ulong range_base[16];
+    ulong range_off[16];
     uint range_size[16];
-    uint range_off[16];
     uint range_count;
     uint base_vertex;
     uint vs_user[16];
@@ -61,7 +61,7 @@ struct GcnComputeConsts {
 static inline uint gcn_ld8(device const uchar* mem, constant GcnDrawConsts& dc, ulong a) {
     for (uint i = 0; i < dc.range_count; ++i) {
         ulong b = dc.range_base[i];
-        if (a >= b && a < b + ulong(dc.range_size[i])) return uint(mem[dc.range_off[i] + uint(a - b)]);
+        if (a >= b && a < b + ulong(dc.range_size[i])) return uint(mem[dc.range_off[i] + (a - b)]);
     }
     return 0u;
 }
@@ -70,7 +70,7 @@ static inline uint gcn_ld32(device const uchar* mem, constant GcnDrawConsts& dc,
     for (uint i = 0; i < dc.range_count; ++i) {
         ulong b = dc.range_base[i];
         if (a >= b && a + 4ul <= b + ulong(dc.range_size[i])) {
-            device const uchar* p = mem + dc.range_off[i] + uint(a - b);
+            device const uchar* p = mem + dc.range_off[i] + (a - b);
             return uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
         }
     }
@@ -119,7 +119,7 @@ static inline void gcn_st32(device uchar* mem, constant GcnComputeConsts& dc, ul
 static inline void gcn_st8(device uchar* mem, constant GcnDrawConsts& dc, ulong a, uint v) {
     for (uint i = 0; i < dc.range_count; ++i) {
         ulong b = dc.range_base[i];
-        if (a >= b && a < b + ulong(dc.range_size[i])) { mem[dc.range_off[i] + uint(a - b)] = uchar(v); return; }
+        if (a >= b && a < b + ulong(dc.range_size[i])) { mem[dc.range_off[i] + (a - b)] = uchar(v); return; }
     }
 }
 static inline void gcn_st16(device uchar* mem, constant GcnDrawConsts& dc, ulong a, uint v) {
@@ -130,7 +130,7 @@ static inline void gcn_st32(device uchar* mem, constant GcnDrawConsts& dc, ulong
     for (uint i = 0; i < dc.range_count; ++i) {
         ulong b = dc.range_base[i];
         if (a >= b && a + 4ul <= b + ulong(dc.range_size[i])) {
-            device uchar* p = mem + dc.range_off[i] + uint(a - b);
+            device uchar* p = mem + dc.range_off[i] + (a - b);
             p[0] = uchar(v); p[1] = uchar(v >> 8); p[2] = uchar(v >> 16); p[3] = uchar(v >> 24);
             return;
         }

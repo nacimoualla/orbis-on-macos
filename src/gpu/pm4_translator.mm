@@ -1976,6 +1976,21 @@ bool Pm4Translator::execute_auto_draw(u32 vtx_count, PrimitiveType prim_type, i3
 bool Pm4Translator::execute_packet(const Pm4Packet& packet) {
     if (!m_impl) return false;
     m_impl->packets_processed++;
+    // A packet that writes guest memory from the command stream (labels,
+    // WRITE_DATA, DMA) makes earlier draw snapshots stale for later draws.
+    struct SnapshotInvalidate {
+        Impl* im;
+        bool on;
+        ~SnapshotInvalidate() {
+            if (on && im->gcn_cache) im->gcn_cache->invalidate_snapshots();
+        }
+    } snapshot_invalidate{m_impl.get(), packet.header.type == Pm4PacketType::Type3 &&
+                                            (packet.header.opcode == IT_WRITE_DATA || packet.header.opcode == IT_DMA_DATA ||
+                                             packet.header.opcode == IT_CP_DMA || packet.header.opcode == IT_COPY_DATA ||
+                                             packet.header.opcode == IT_ATOMIC_MEM ||
+                                             packet.header.opcode == IT_EVENT_WRITE_EOP ||
+                                             packet.header.opcode == IT_EVENT_WRITE_EOS ||
+                                             packet.header.opcode == IT_RELEASE_MEM)};
     if (m_impl->metal && m_impl->metal->frame_in_progress()) {
         m_impl->frame_stats.packets++;
     }
@@ -3108,6 +3123,8 @@ usize Pm4Translator::execute_command_buffer(GuestAddr dcb_gpu_addr, usize size_b
     if (!m_impl->memory->is_valid_address(dcb_gpu_addr, size_bytes)) {
         return 0;
     }
+    // The guest may have rewritten memory since the last command buffer.
+    if (m_impl->gcn_cache) m_impl->gcn_cache->invalidate_snapshots();
 
     const u32* live_dwords = m_impl->memory->to_host_ptr<u32>(dcb_gpu_addr);
     if (!live_dwords) return 0;

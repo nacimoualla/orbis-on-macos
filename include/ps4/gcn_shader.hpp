@@ -189,8 +189,8 @@ struct ComputeConsts {
 /// by the translator).
 struct DrawConsts {
     u64 range_base[binding::kMaxRanges];
+    u64 range_off[binding::kMaxRanges];   // byte offset of the range's copy in the bound buffer
     u32 range_size[binding::kMaxRanges];
-    u32 range_off[binding::kMaxRanges];
     u32 range_count;
     u32 base_vertex;
     u32 vs_user[16];
