@@ -238,6 +238,9 @@ bool DisplayWindow::initialize(MetalBackend& metal, const WindowConfig& config) 
             return false;
         }
 
+        // ARC owns the window. By default -close also releases it, which freed it
+        // twice and crashed when the autorelease pool drained.
+        m_impl->window.releasedWhenClosed = NO;
         [m_impl->window setTitle:[NSString stringWithUTF8String:config.title.c_str()]];
         [m_impl->window center];
 
