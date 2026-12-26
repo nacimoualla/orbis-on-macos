@@ -380,123 +380,92 @@ The goal is to activate the existing `JitCompiler`/`Arm64Emitter` for throughput
 
 ---
 
-*All phases 1 through 15 successfully implemented and verified with 100% test pass rate!*
+*Phases 1 to 15 are complete.*
 
 ---
 
-# 🚧 Next Up — Candidate Phases (16+)
+# 🚧 Current work — Phases 16+
 
-_Phases 1–15 built the runtime and are verified against synthetic `samples/*.elf` fixtures. The phases below are the identified next steps to progress from samples toward running real retail titles, ordered by dependency and impact._
+_Phases 1–15 built the runtime against the synthetic `samples/*.elf` files. The phases below take it to retail games. A ticked step exists in the code; an open one says what is missing. Last checked against the code: 2026-12-26. Live tracking: [issue #1](https://github.com/nacimoualla/orbis-on-macos/issues/1)._
 
-### Verified starting points (current tree)
-- The **ARM64 JIT (`Arm64Emitter`) is connected** — `cpu.set_jit_compiler(&jit)` active by default with seamless interpreter fallback and W^X support.
-- **Input does not exist yet** — no `libScePad` HLE, no GameController backend, and no keyboard/mouse capture in `DisplayWindow`, despite ADR 0009.
-- **HLE breadth is thin** — only `libSceFios2` (done) and `libSceCommonDialog` are substantially implemented; `libSceVideoOut`, `libSceUserService`, `libSceSysmodule`, `libSceNgs2` and media decoders are missing. (`libaudioout` symbols are registered.)
-- **Graphics uses a target-aware compatibility pipeline** — frame batching, resource caching, and explicit per-signature shader fallback are complete for this milestone. Arbitrary GCN-to-MSL translation and complete video-out remain future work; ADR 0007's full shader translation and texture/sampler binding are not yet implemented.
+### What to do next
 
-## 📌 Phase 16: Input — GameController Framework (closes ADR 0009)
+1. **Merge `claude/fios2-async-op-handle-0a0ff7`.** It takes inFAMOUS Second Son to its title screen and adds H.264 video decoding (`libSceVideodec`), PSARC archives, thread-safe guest heaps and GPU fence fixes. None of that is in `main` yet.
+2. **GPU performance** (Phase 23), the main limit in that game.
+3. **Find and fill missing system calls** (Phases 18 and 24), to get more games to boot.
 
-- [ ] **Step 16.1: `libScePad` HLE**
-  - Implement `scePadOpen/Read/Close/etc.` mapping a controller port to an abstract input state.
+## 📌 Phase 16: Input ([#3](https://github.com/nacimoualla/orbis-on-macos/issues/3), ADR 0009)
 
-- [ ] **Step 16.2: GCController backend**
-  - Adopt DualShock 4 / DualSense / Xbox controllers via `GameController.framework`.
+- [x] **Step 16.1: `libScePad` HLE** — open, read, close, touch pad and controller information (`tests/test_input.cpp`).
+- [x] **Step 16.2: Controller buttons** — DualShock 4, DualSense, Xbox and MFi through `GameController.framework`. The left stick acts as the D-pad.
+- [x] **Step 16.3: Keyboard and mouse** — `DisplayWindow` turns key and mouse events into pad state; `libSceMouse` is implemented.
+- [ ] **Step 16.4: Analog input**
+  - Real stick positions, including the right stick, and trigger pressure. Triggers are on/off today.
+  - Dead zones, per-game remapping and vibration.
 
-- [ ] **Step 16.3: Keyboard/mouse capture in `DisplayWindow`**
-  - Translate NSEvent key/mouse events into pad/analog state (matches shadPS4's default bindings).
+## 📌 Phase 17: Display and present ([#4](https://github.com/nacimoualla/orbis-on-macos/issues/4))
 
-- [ ] **Step 16.4: Analog processing**
-  - Deadzone handling, trigger/L2-R2 analog range, per-game remap.
+- [x] **Step 17.1: `libSceVideoOut` HLE** — buffer registration, flips, flip events and vblank status.
+- [x] **Step 17.2: Present on flip** — `sceVideoOutSubmitFlip` presents in the window, paced to a 60 Hz vblank.
+- [ ] **Step 17.3: Flip rate and resolution**
+  - `sceVideoOutSetFlipRate` is accepted but ignored, so 30 fps games are not paced to 30.
+  - The reported resolution is always 1920×1080.
 
-## 📌 Phase 17: Display & Present — `libSceVideoOut` / flip
+## 📌 Phase 18: System library coverage ([#5](https://github.com/nacimoualla/orbis-on-macos/issues/5))
 
-- [ ] **Step 17.1: `libSceVideoOut` HLE**
-  - Register/allocate flip chains, set flip rate (30/60), resolution from `param.sfo`.
+- [x] **Step 18.1: `libSceUserService` and `libSceSysmodule`** — user id, name and login event. Every module is reported as loaded.
+- [x] **Step 18.2: Offline network** — `libSceNp*`, `libSceNet` and `libSceHttp` behave like a signed-out console.
+- [ ] **Step 18.3: `libSceNgs2`** — not started; route its mixer into the CoreAudio backend.
+- [ ] **Step 18.4: Media decoders** — `libSceVideodec` is on the branch above. `libSceJpegDec`, `libScePngDec` and `libSceAvPlayer` are not started.
 
-- [ ] **Step 17.2: Present on flip**
-  - Blit the Metal framebuffer to the `DisplayWindow` presenter on `sceVideoOutSubmitFlip`/`flipRate`.
+## 📌 Phase 19: GCN → MSL shader translation ([#6](https://github.com/nacimoualla/orbis-on-macos/issues/6), ADR 0007)
 
-- [ ] **Step 17.3: Scanout metadata**
-  - Derive initial width/height/tiling from `sce_sys/param.sfo`.
+- [x] **Step 19.1: Decode the GCN shader ISA** (`src/gpu/gcn_decoder.cpp`)
+- [x] **Step 19.2: Map registers, varyings and descriptors to MSL** (`src/gpu/gcn_to_msl.cpp`, a direct emitter; see the ADR 0007 amendment)
+- [x] **Step 19.3: Replace the fixed mesh shader** (`src/gpu/gcn_pipeline.mm`; the fixed shader stays as a fallback)
+- [x] **Step 19.4: Texture and sampler binding** — linear and micro-tiled layouts, including BC-compressed formats (`src/gpu/bc_decode.cpp`)
 
-## 📌 Phase 18: Expand HLE Coverage (game-critical `libSce` modules)
-
-- [ ] **Step 18.1: `libSceUserService` + `libSceSysmodule`**
-  - Initial user id / username, and module load/unload bookkeeping.
-
-- [ ] **Step 18.2: `libSceNgs2`**
-  - Route the game audio mixer into the existing CoreAudio backend alongside `libaudioout`.
-
-- [ ] **Step 18.3: Media decoders**
-  - `libSceJpegDec`, `libScePngDec`, `libSceSulpha`/`libSceAvPlayer` stubs as needed.
-
-- [ ] **Step 18.4: Offline network/NP stubs**
-  - `libSceNpManager`, `libSceNet` returning benign offline values.
-
-## 📌 Phase 19: Real GCN → MSL Shader Translation (closes ADR 0007)
-
-### Flappy GPU smoke evidence
-
-Run the bounded retail smoke harness with:
+To check it against a real game, with Flappy Bird installed under `games/` (the test is skipped otherwise):
 
 ```bash
 cmake --build build --target test_flappy_gpu
 ctest --test-dir build -R Flappy_GpuSmoke --output-on-failure
 ```
 
-The harness validates exactly 120 guest frame iterations and records
-`frames`, `draws`, `packets`, `unsupported_packets`, `upload_bytes`, and
-elapsed milliseconds, including a completed non-black framebuffer readback.
-Shader signatures and unsupported PM4 counts remain the evidence-driven queue
-for subsequent Flappy fidelity work.
+It runs 120 guest frames, prints draw, packet and unsupported-packet counts, and fails if nothing is drawn or the centre pixel is black.
 
-- [x] **Step 19.1: Parse GCN/AMDGPU shader ISA** (`src/gpu/gcn_decoder.cpp`)
-  - Decode vertex/fragment/compute shaders (leveraging SPIRV-Tools/Slang where appropriate).
+## 📌 Phase 20: GPU features ([#7](https://github.com/nacimoualla/orbis-on-macos/issues/7))
 
-- [x] **Step 19.2: Map registers/varyings/descriptors to MSL** (`src/gpu/gcn_to_msl.cpp`, direct emitter — see ADR 0007 amendment)
-  - Input semantics, uniform/constant buffers, resource descriptor tables.
+- [x] **Step 20.1: Context registers** — depth and stencil, culling, depth bias, viewport, scissors, and multiple and offscreen render targets (`src/gpu/gpu_state.cpp`, `tests/test_gcn_shader.mm`).
+- [x] **Step 20.2: Compute and fences** — direct and indirect dispatch, end-of-pipe labels and interrupts.
+- [ ] **Step 20.3: Remaining texture types** — cubemaps, texture arrays, 3D textures, macro-tiled layouts, and sampling a depth buffer.
+- [ ] **Step 20.4: Occlusion queries** — results are not emulated; predicated draws always run.
 
-- [x] **Step 19.3: Replace the fixed mesh shader** (`src/gpu/gcn_pipeline.mm`; fixed shader kept as fallback)
-  - Compile translated vertex/fragment `MTLRenderPipelineState` instead of the inline MSL in `pm4_translator.mm`.
+## 📌 Phase 21: Loading retail games ([#8](https://github.com/nacimoualla/orbis-on-macos/issues/8))
 
-- [x] **Step 19.4: Texture + sampler binding** (linear + micro-tiled; macro tiling / BCn pending)
-  - `T#`/`S#` descriptors → `MTLTexture`/`MTLSamplerState`.
+- [x] **Step 21.1: SELF containers** — `ElfLoader` and `scripts/unpack_self.py` read unencrypted, uncompressed SELF files. There is no decryption, and the project ships no keys.
+- [x] **Step 21.2: `.pkg` import** — `scripts/extract_games.py` and the library app import packages, using the external `ps4-pkg-tool`.
+- [x] **Step 21.3: `param.sfo`** — title, title id and version are used by the library app and save data (`src/core/sfo.cpp`).
 
-## 📌 Phase 20: PM4 / GPU Feature Expansion
+## 📌 Phase 22: Threads, save data and users ([#9](https://github.com/nacimoualla/orbis-on-macos/issues/9))
 
-- [ ] **Step 20.1: Full context-register handling**
-  - Depth/stencil, scissor, multiple render targets, viewport from `IT_SET_CONTEXT_REG`.
-  - Done (`src/gpu/gpu_state.cpp`, `tests/test_gpu_state.cpp`, `tests/test_gcn_shader.mm`): depth/stencil buffers and tests (incl. `DB_RENDER_CONTROL` clears), culling and winding, depth bias and clamp, viewport with Z range and Y flip, screen/generic/window/viewport scissor, PS depth export and fragment position / front-face inputs; multiple and offscreen render targets (render-to-texture), sampling rendered targets via GCN pipeline.
-  - Pending: sampling a depth buffer.
+- [x] **Step 22.1: Host threads** — each guest thread runs on its own host thread with its own CPU context and TLS base.
+- [x] **Step 22.2: Core sync primitives** — mutexes, condition variables, semaphores, event flags and event queues.
+- [ ] **Step 22.3: Read-write locks** — no `pthread_rwlock` / `scePthreadRwlock` function is implemented.
+- [x] **Step 22.4: Save data and trophies** — saves go to real folders by user and title, and trophy unlocks are tracked (`tests/test_save_data_trophy.cpp`).
+- [ ] **Step 22.5: A fixed save location** — saves go to `vfs_root/` in the current folder, so they depend on where the runner starts. Move them to `~/Library/Application Support`.
 
-- [ ] **Step 20.2: Textures & samplers**
-  - Texture upload path, sampler states, cubemaps.
+## 📌 Phase 23: Performance
 
-- [ ] **Step 20.3: Sync & compute**
-  - Occlusion queries, fences/`IT_EVENT_WRITE`, compute dispatch (`IT_DISPATCH_DIRECT`) if feasible.
+- [ ] **Step 23.1: Fewer and cheaper render passes** ([#19](https://github.com/nacimoualla/orbis-on-macos/issues/19)) — the inFAMOUS title screen runs at 4–5 fps with about 118 passes per frame.
+- [ ] **Step 23.2: Pipeline cache on disk** ([#20](https://github.com/nacimoualla/orbis-on-macos/issues/20)) — measure the gain first.
 
-## 📌 Phase 21: SELF / Retail Loading & `.pkg`
+## 📌 Phase 24: Tooling and maintenance
 
-- [ ] **Step 21.1: SELF header + NPDRM/keystone**
-  - Parse `SCE` header and decrypt `eboot.bin` (legally-dumped titles only).
-
-- [ ] **Step 21.2: Integrate `.pkg` unpacking**
-  - Fold `scripts/unpack_self.py` logic into the loader/install flow.
-
-- [ ] **Step 21.3: Parse `sce_sys/param.sfo`**
-  - Title id, version, parental level, display resolution.
-
-## 📌 Phase 22: Concurrency, Save Data & Users
-
-- [ ] **Step 22.1: Real host-thread scheduling**
-  - Run guest threads on host threads; maintain per-thread CPU context + TLS FS/GS bases.
-
-- [ ] **Step 22.2: `libkernel` sync primitives**
-  - Mutex, condvar, semaphore, rwlock (extend the threading HLE).
-
-- [ ] **Step 22.3: Save data & users**
-  - Mount `savedata` to `~/Library/Application Support/<title>`, trophies, per-user profiles.
+- [x] **Step 24.1: Working CI** — a current macOS runner, asserts on in tests, and game-dependent tests skipped when the game is missing ([#18](https://github.com/nacimoualla/orbis-on-macos/pull/18)).
+- [ ] **Step 24.2: Per-game report of unimplemented system calls** ([#21](https://github.com/nacimoualla/orbis-on-macos/issues/21))
+- [ ] **Step 24.3: Split `nid_registry.cpp` by library** ([#22](https://github.com/nacimoualla/orbis-on-macos/issues/22)) — after the branch above is merged.
 
 ---
 
-*These phases are candidates; reorder based on which real titles you target first.*
+*Reorder these based on the games you target first.*

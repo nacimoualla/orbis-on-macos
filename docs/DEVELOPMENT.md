@@ -47,7 +47,7 @@ PS4_LOAD_PRX=1 PS4_FRAMES=300 PS4_AUTO_TAP=130,2,1 PS4_GPU_READBACK=/tmp/frames 
 
 ## Testing
 
-The suite is headless — it exercises CPU translation, memory mapping, the linker, and offscreen Metal rendering without opening a window (31 CTest targets):
+The suite is headless — it exercises CPU translation, memory mapping, the linker, and offscreen Metal rendering without opening a window (33 CTest targets):
 
 ```bash
 cd build && ctest --output-on-failure
