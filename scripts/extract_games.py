@@ -508,6 +508,37 @@ def extract_archive(
     return extracted_files
 
 
+def link_title_id(link: Path, game_dir: Path):
+    """Point <title_id> at the extracted <content_id> folder, for convenient lookup."""
+    try:
+        if game_dir.is_dir() and not link.exists():
+            os.symlink(game_dir.name, link)
+    except OSError:
+        pass
+
+
+def replace_game_dir(new_dir: Path, final_dir: Path):
+    """Move new_dir to final_dir. A previous extraction there is deleted only
+    once the new one is in place, and its saves (vfs_root/) are carried over."""
+    if not final_dir.exists():
+        new_dir.rename(final_dir)
+        return
+    old_dir = final_dir.with_name(f"{final_dir.name}.old-{os.getpid()}")
+    final_dir.rename(old_dir)
+    try:
+        new_dir.rename(final_dir)
+        saves = old_dir / "vfs_root"
+        if saves.is_dir():
+            if (final_dir / "vfs_root").exists():
+                shutil.rmtree(final_dir / "vfs_root")
+            saves.rename(final_dir / "vfs_root")
+    except OSError:
+        if not final_dir.exists():
+            old_dir.rename(final_dir)
+        raise
+    shutil.rmtree(old_dir)
+
+
 def extract_pkg(
     pkg_path: Path,
     games_dir: Path,
@@ -552,6 +583,11 @@ def extract_pkg(
 
     target_parent.mkdir(parents=True, exist_ok=True)
     extracted_title_dir = target_parent / title_id
+    # An earlier extraction left <title_id> as a link to <content_id>. Unpacking
+    # through it would write into the installed game, and then delete it.
+    if extracted_title_dir.is_symlink():
+        extracted_title_dir.unlink()
+    had_title_dir = extracted_title_dir.exists()
     extracted_title_dir.mkdir(parents=True, exist_ok=True)
 
     # Pre-create internal directories so unpatched ps4-pkg-tool will not fail fopen
@@ -599,19 +635,15 @@ def extract_pkg(
     if ret != 0:
         err_msg = "\n".join(tracker.error_lines) if tracker.error_lines else f"Process exited with return code {ret}"
         log_fail(f"ps4-pkg-tool failed with return code {ret}:\n{err_msg}")
+        if extracted_title_dir != final_dir and not had_title_dir:
+            shutil.rmtree(extracted_title_dir, ignore_errors=True)
+            link_title_id(extracted_title_dir, final_dir)
         return None
 
     # ps4-pkg-tool creates <target_parent>/<title_id>
     if extracted_title_dir.is_dir() and extracted_title_dir != final_dir:
-        if final_dir.exists():
-            shutil.rmtree(final_dir)
-        extracted_title_dir.rename(final_dir)
-        # Create a title_id symlink pointing to content_id for convenient lookup
-        try:
-            if not extracted_title_dir.exists():
-                os.symlink(content_id, extracted_title_dir)
-        except OSError:
-            pass
+        replace_game_dir(extracted_title_dir, final_dir)
+        link_title_id(extracted_title_dir, final_dir)
     elif not final_dir.is_dir():
         # Check if ps4-pkg-tool extracted directly into target_parent
         if (target_parent / "eboot.bin").is_file():
@@ -761,7 +793,7 @@ def main():
         "--force",
         "-f",
         action="store_true",
-        help="Force re-extraction of already extracted games",
+        help="Force re-extraction of already extracted games (keeps vfs_root/ saves)",
     )
     parser.add_argument(
         "--dry-run",
