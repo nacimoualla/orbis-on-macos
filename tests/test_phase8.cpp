@@ -3,7 +3,12 @@
 #include "ps4/display_window.hpp"
 #include "ps4/metal_backend.hpp"
 
+// Objective-C runtime entry points behind @autoreleasepool (this file is C++).
+extern "C" void* objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void* pool);
+
 int main() {
+    std::cout << std::unitbuf; // keep progress lines if a test crashes
     std::cout << "[PHASE 8] Starting DisplayWindow & CAMetalLayer Presentation tests...\n";
 
     // Test 1: Default & custom WindowConfig
@@ -140,6 +145,22 @@ int main() {
         assert(ms.delta_x == 0 && ms.delta_y == 0);
         std::cout << "  ✓ Test 9: DisplayWindow input_pad_state and input_mouse_state verified\n";
     }
+
+    // Test 10: closing a native window must not release it twice. The crash only
+    // showed when an enclosing autorelease pool drained, so drain one here.
+    for (int i = 0; i < 2; ++i) {
+        void* pool = objc_autoreleasePoolPush();
+        {
+            ps4::DisplayWindow window;
+            ps4::WindowConfig cfg{.title = "Close Test", .width = 320, .height = 180, .headless = false};
+            assert(window.initialize(metal, cfg));
+            assert(window.present_frame());
+            window.close();
+            assert(!window.is_open());
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+    std::cout << "  ✓ Test 10: Closed windows are released exactly once\n";
 
     std::cout << "[PHASE 8] PASS: All DisplayWindow & Presentation tests passed!\n";
     return 0;

@@ -77,7 +77,7 @@ The runtime foundation is done: loader, memory, JIT, linker, HLE, file system, M
 ## Developing
 
 ```bash
-cd build && ctest --output-on-failure      # 31 headless test targets
+cd build && ctest --output-on-failure      # 33 headless test targets
 scripts/x86_diff/run.sh                    # interpreter and JIT vs real x86 hardware
 ```
 

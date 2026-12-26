@@ -27,6 +27,11 @@ void check(bool cond, const char* what) {
     if (!cond) ++g_failures;
 }
 
+bool is_dir(const char* p) {
+    struct stat st{};
+    return ::stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
 void mkdirp(const std::string& p) { ::mkdir(p.c_str(), 0755); }
 
 std::string temp_root() {
@@ -85,8 +90,12 @@ int main() {
             check(g.id != "flappy_bird", "publisher dir is not listed as a title");
             check(g.id != "thomas_was_alone", "thomas publisher dir is not listed as a title");
         }
-        check(found_flappy, "found the real content-id title directory");
-        check(found_thomas, "found the real thomas title directory");
+        // Retail games are never committed, so each title is only required when
+        // its directory is present.
+        if (is_dir("games/flappy_bird")) check(found_flappy, "found the real content-id title directory");
+        else std::printf("  [SKIP] games/flappy_bird is not installed\n");
+        if (is_dir("games/thomas_was_alone")) check(found_thomas, "found the real thomas title directory");
+        else std::printf("  [SKIP] games/thomas_was_alone is not installed\n");
     }
 
     // --- Test 2: synthetic nested layout ---

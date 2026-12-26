@@ -18,7 +18,7 @@ The window runs the game's main thread on its own host thread and presents every
 
 What this path exercises: full-AOT Mono with Boehm GC stop-the-world (guest exception delivery via `sceKernelRaiseException`), Unity's preload/scene-load threads, FMOD audio paced by `sceAudioOutOutput`, the user-service login that opens the pad, Gnm command-buffer building (`sceGnmSet/Update*Shader*`, draws, EOP interrupts) and AVX-heavy engine math in the JIT.
 
-**Headless smoke test.** `test_flappy_gpu` drives the same title offscreen; it expects the game at `games/flappy_bird/ED1633-NPXX51362_00-TER1520000000000/` and fails without it (exclude it with `ctest -E Flappy`):
+**Headless smoke test.** `test_flappy_gpu` drives the same title offscreen; it expects the game at `games/flappy_bird/ED1633-NPXX51362_00-TER1520000000000/` and is reported as skipped without it:
 
 ```bash
 PS4_LOAD_PRX=1 PS4_FRAMES=300 PS4_AUTO_TAP=130,2,1 PS4_GPU_READBACK=/tmp/frames ./build/test_flappy_gpu
@@ -47,7 +47,7 @@ PS4_LOAD_PRX=1 PS4_FRAMES=300 PS4_AUTO_TAP=130,2,1 PS4_GPU_READBACK=/tmp/frames 
 
 ## Testing
 
-The suite is headless — it exercises CPU translation, memory mapping, the linker, and offscreen Metal rendering without opening a window (31 CTest targets):
+The suite is headless — it exercises CPU translation, memory mapping, the linker, and offscreen Metal rendering without opening a window (33 CTest targets):
 
 ```bash
 cd build && ctest --output-on-failure
