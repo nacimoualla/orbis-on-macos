@@ -195,6 +195,8 @@ if (Python3_EXECUTABLE)
     add_test(NAME ScenarioTools
         COMMAND "${Python3_EXECUTABLE}" -m unittest discover
             -s "${CMAKE_SOURCE_DIR}/scripts/scenario" -p "test_*.py")
+    add_test(NAME GameReextract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/test_reextract.py")
     add_test(NAME GoldenFrameRegression
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/golden_frame_test.py"
             --runner "$<TARGET_FILE:ps4-runner>"
