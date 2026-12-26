@@ -437,9 +437,10 @@ It runs 120 guest frames, prints draw, packet and unsupported-packet counts, and
 ## 📌 Phase 20: GPU features ([#7](https://github.com/nacimoualla/orbis-on-macos/issues/7))
 
 - [x] **Step 20.1: Context registers** — depth and stencil, culling, depth bias, viewport, scissors, and multiple and offscreen render targets (`src/gpu/gpu_state.cpp`, `tests/test_gcn_shader.mm`).
-- [x] **Step 20.2: Compute and fences** — direct and indirect dispatch, end-of-pipe labels and interrupts.
+- [x] **Step 20.2: Compute and fences** — direct dispatch, end-of-pipe labels and interrupts.
 - [ ] **Step 20.3: Remaining texture types** — cubemaps, texture arrays, 3D textures, macro-tiled layouts, and sampling a depth buffer.
 - [ ] **Step 20.4: Occlusion queries** — results are not emulated; predicated draws always run.
+- [ ] **Step 20.5: Indirect dispatch** — `IT_DISPATCH_INDIRECT` packets are not handled.
 
 ## 📌 Phase 21: Loading retail games ([#8](https://github.com/nacimoualla/orbis-on-macos/issues/8))
 
@@ -452,8 +453,9 @@ It runs 120 guest frames, prints draw, packet and unsupported-packet counts, and
 - [x] **Step 22.1: Host threads** — each guest thread runs on its own host thread with its own CPU context and TLS base.
 - [x] **Step 22.2: Core sync primitives** — mutexes, condition variables, semaphores, event flags and event queues.
 - [ ] **Step 22.3: Read-write locks** — no `pthread_rwlock` / `scePthreadRwlock` function is implemented.
-- [x] **Step 22.4: Save data and trophies** — saves go to real folders by user and title, and trophy unlocks are tracked (`tests/test_save_data_trophy.cpp`).
+- [x] **Step 22.4: Save data** — saves go to real folders by user and title (`tests/test_save_data_trophy.cpp`).
 - [ ] **Step 22.5: A fixed save location** — saves go to `vfs_root/` in the current folder, so they depend on where the runner starts. Move them to `~/Library/Application Support`.
+- [ ] **Step 22.6: Lasting trophies** — unlocks work but are kept in memory, so they are lost when the game exits.
 
 ## 📌 Phase 23: Performance
 
