@@ -228,6 +228,10 @@ def record_to_csv(csv_path, rows):
             writer.writerow(row)
 
 
+# SKIP_RETURN_CODE in CMakeLists.txt: ctest reports the test as skipped.
+SKIP_EXIT_CODE = 77
+
+
 def main():
     parser = argparse.ArgumentParser(description="Golden-frame regression test")
     parser.add_argument("--runner", default="build/ps4-runner", help="Path to ps4-runner")
@@ -266,6 +270,7 @@ def main():
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     all_passed = True
+    games_run = 0
     csv_rows = []
 
     for game in SCENES:
@@ -280,6 +285,7 @@ def main():
         if not eboot:
             print(f"[SKIP] Game binary not found: {game['rel_eboot']}")
             continue
+        games_run += 1
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             env = os.environ.copy()
@@ -389,6 +395,9 @@ def main():
         record_to_csv(csv_path, csv_rows)
         print(f"\n[FPS Metrics] Recorded {len(csv_rows)} rows to {csv_path}")
 
+    if games_run == 0:
+        print("[SKIP] No golden-frame game is installed")
+        return SKIP_EXIT_CODE
     return 0 if all_passed else 1
 
 

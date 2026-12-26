@@ -156,6 +156,8 @@ add_test(NAME Phase14_MeshPipeline COMMAND test_phase14)
 add_executable(test_phase15 tests/test_phase15.cpp)
 target_link_libraries(test_phase15 PRIVATE ps4_core)
 add_test(NAME Phase15_JitExecutorIntegration COMMAND test_phase15)
+# Reads samples/triangle_orbis.elf, so it must run from the source root.
+set_tests_properties(Phase15_JitExecutorIntegration PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 add_executable(test_fios2_async tests/test_fios2_async.cpp)
 target_link_libraries(test_fios2_async PRIVATE ps4_core)
@@ -176,7 +178,9 @@ add_test(NAME Phase19_GcnShader COMMAND test_gcn_shader)
 add_executable(test_gpu_state tests/test_gpu_state.cpp)
 target_link_libraries(test_gpu_state PRIVATE ps4_core)
 add_test(NAME Phase20_GpuState COMMAND test_gpu_state)
-set_tests_properties(Flappy_GpuSmoke PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} RUN_SERIAL TRUE)
+# Exit code 77 = the game is not installed: report "Skipped", not a failure.
+set_tests_properties(Flappy_GpuSmoke PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} RUN_SERIAL TRUE
+    SKIP_RETURN_CODE 77)
 
 add_executable(test_bc_decode tests/test_bc_decode.cpp)
 target_link_libraries(test_bc_decode PRIVATE ps4_core)
@@ -199,7 +203,8 @@ if (Python3_EXECUTABLE)
     set_tests_properties(GoldenFrameRegression PROPERTIES
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
         TIMEOUT 180
-        RUN_SERIAL TRUE)
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77)
 endif()
 
 
@@ -314,3 +319,14 @@ set_source_files_properties(src/debug/capture.mm PROPERTIES COMPILE_FLAGS "-fobj
 add_executable(test_save_data_trophy tests/test_save_data_trophy.cpp)
 target_link_libraries(test_save_data_trophy PRIVATE ps4_core)
 add_test(NAME SaveDataTrophy COMMAND test_save_data_trophy)
+
+# The tests check with assert(), often with the setup call inside it. Release
+# defines NDEBUG, which would compile those checks and calls away, so undefine it
+# for every test_* target. ps4_core keeps its normal flags: the tests exercise
+# the same library code that ships. Keep this block after the last test target.
+get_property(all_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(target IN LISTS all_targets)
+    if(target MATCHES "^test_")
+        target_compile_options(${target} PRIVATE -UNDEBUG)
+    endif()
+endforeach()

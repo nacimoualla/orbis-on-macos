@@ -21,6 +21,7 @@
 
 namespace {
 constexpr int kDefaultFrames = 120;
+constexpr int kSkipExitCode = 77; // SKIP_RETURN_CODE in CMakeLists.txt
 const std::filesystem::path kElf =
     std::filesystem::path(CMAKE_SOURCE_DIR) /
     "games/flappy_bird/ED1633-NPXX51362_00-TER1520000000000/eboot.elf";
@@ -32,8 +33,10 @@ int fail(const std::string& message) {
 } // namespace
 
 int main() {
-    if (!std::filesystem::is_regular_file(kElf))
-        return fail("missing retail target: " + kElf.string());
+    if (!std::filesystem::is_regular_file(kElf)) {
+        std::cout << "[SKIP] Flappy Bird is not installed: " << kElf.string() << "\n";
+        return kSkipExitCode;
+    }
     std::ifstream file(kElf, std::ios::binary | std::ios::ate);
     if (!file) return fail("cannot open retail target: " + kElf.string());
     const auto size = file.tellg();
