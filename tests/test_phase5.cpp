@@ -178,10 +178,10 @@ int main() {
     {
         ps4::CpuExecutor cpu(memory, syscalls);
         assert(cpu.setup_default_stack());
-        assert(cpu.context().rsp % 16 == 0); // 16-byte aligned
+        assert(cpu.context().rsp % 16 == 8); // 16n - 8, as after a call
         assert(cpu.context().rsp > 0x1FFF00000ULL);
         assert(cpu.context().rsp <= ps4::GUEST_MEMORY_SIZE);
-        std::cout << "  ✓ Test 1: Stack allocated and 16-byte aligned\n";
+        std::cout << "  ✓ Test 1: Stack allocated with entry alignment\n";
     }
 
     // Test 2: NOP and HLT
