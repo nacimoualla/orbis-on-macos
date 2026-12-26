@@ -73,14 +73,115 @@ int main() {
         std::cout << "  ✓ VMOVLPS VEX map=1 opcode 0x13 128-bit store and 256-bit rejection verified\n";
     }
 
+    // VZEROUPPER (C5 F8 77) clears bits 255:128 of every ymm and keeps the low
+    // halves; VZEROALL (C5 FC 77) clears everything. Neither has a ModRM byte.
+    {
+        ps4::CpuExecutor cpu(memory, syscalls);
+        const ps4::GuestAddr code_addr = 0x403200ULL;
+        const ps4::u8 code[] = {0xC5, 0xF8, 0x77, 0xC5, 0xFC, 0x77, 0xF4};
+        assert(memory.write_bytes(code_addr, code, sizeof(code)));
+        for (int r = 0; r < 16; ++r)
+            for (int q = 0; q < 4; ++q) cpu.context().ymm[r].q[q] = 0x1111111111111111ULL * (r + 1) + q;
+        cpu.set_entry_point(code_addr);
+        assert(cpu.step() == ps4::StepResult::Ok);
+        assert(cpu.context().rip == code_addr + 3);
+        for (int r = 0; r < 16; ++r) {
+            assert(cpu.context().ymm[r].q[0] == 0x1111111111111111ULL * (r + 1));
+            assert(cpu.context().ymm[r].q[1] == 0x1111111111111111ULL * (r + 1) + 1);
+            assert(cpu.context().ymm[r].q[2] == 0 && cpu.context().ymm[r].q[3] == 0);
+        }
+        assert(cpu.step() == ps4::StepResult::Ok);
+        assert(cpu.context().rip == code_addr + 6);
+        for (int r = 0; r < 16; ++r)
+            for (int q = 0; q < 4; ++q) assert(cpu.context().ymm[r].q[q] == 0);
+        std::cout << "  ✓ VZEROUPPER / VZEROALL verified\n";
+    }
+
+    // VDPPS adds the products pairwise, (p0 + p1) + (p2 + p3). With products
+    // 1e8, 1, -1e8, 1 that is 1e8 + -1e8 = 0; adding left to right gives 1.
+    {
+        ps4::CpuExecutor cpu(memory, syscalls);
+        const ps4::GuestAddr code_addr = 0x403300ULL;
+        const ps4::u8 code[] = {0xC4, 0xE3, 0x71, 0x40, 0xC2, 0xF1, 0xF4};  // vdpps xmm0, xmm1, xmm2, 0xf1
+        assert(memory.write_bytes(code_addr, code, sizeof(code)));
+        const float a[4] = {1e8f, 1.0f, -1e8f, 1.0f};
+        for (int i = 0; i < 4; ++i) {
+            cpu.context().ymm[1].f[i] = a[i];
+            cpu.context().ymm[2].f[i] = 1.0f;
+        }
+        cpu.set_entry_point(code_addr);
+        assert(cpu.step() == ps4::StepResult::Ok);
+        assert(cpu.context().ymm[0].f[0] == 0.0f);
+        assert(cpu.context().ymm[0].f[1] == 0.0f && cpu.context().ymm[0].q[1] == 0);
+        std::cout << "  ✓ VDPPS pairwise sum verified\n";
+    }
+
+    // AMD SSE4a EXTRQ / INSERTQ (the PS4's Jaguar has them; inFAMOUS Second
+    // Son unpacks animation keys with EXTRQ). Bits 127:64 stay untouched.
+    {
+        ps4::CpuExecutor cpu(memory, syscalls);
+        const ps4::GuestAddr code_addr = 0x403400ULL;
+        const ps4::u8 code[] = {
+            0x66, 0x0F, 0x79, 0xE7,                   // extrq   xmm4, xmm7
+            0x66, 0x0F, 0x78, 0xC0, 0x10, 0x04,       // extrq   xmm0, 16, 4
+            0xF2, 0x0F, 0x79, 0xCA,                   // insertq xmm1, xmm2
+            0xF2, 0x0F, 0x78, 0xDA, 0x04, 0x20,       // insertq xmm3, xmm2, 4, 32
+            0x66, 0x41, 0x0F, 0x79, 0xFE,             // extrq   xmm7, xmm14
+            0x66, 0x0F, 0x78, 0xC5, 0x00, 0x00,       // extrq   xmm5, 0, 0 (length 0 = 64)
+            0xF4};
+        assert(memory.write_bytes(code_addr, code, sizeof(code)));
+        auto& c = cpu.context();
+        c.ymm[4].q[0] = 0x0123456789ABCDEFULL; c.ymm[4].q[1] = 0x1111111111111111ULL;
+        c.ymm[7].q[0] = 0x080C;                                      // idx 8, len 12
+        c.ymm[0].q[0] = 0x0123456789ABCDEFULL; c.ymm[0].q[1] = 0x2222222222222222ULL;
+        c.ymm[1].q[0] = 0xFFFFFFFFFFFFFFFFULL; c.ymm[1].q[1] = 0x3333333333333333ULL;
+        c.ymm[2].q[0] = 0x00000000000ABCD5ULL; c.ymm[2].q[1] = 0x1008; // idx 16, len 8
+        c.ymm[3].q[0] = 0;
+        c.ymm[14].q[0] = 0x2004;                                     // idx 32, len 4
+        c.ymm[5].q[0] = 0xDEADBEEFCAFEF00DULL;
+        cpu.set_entry_point(code_addr);
+        assert(cpu.step() == ps4::StepResult::Ok);
+        assert(c.ymm[4].q[0] == 0xBCD && c.ymm[4].q[1] == 0x1111111111111111ULL);
+        assert(cpu.step() == ps4::StepResult::Ok);
+        assert(c.ymm[0].q[0] == 0xBCDE && c.ymm[0].q[1] == 0x2222222222222222ULL);
+        assert(cpu.step() == ps4::StepResult::Ok);
+        assert(c.ymm[1].q[0] == 0xFFFFFFFFFFD5FFFFULL && c.ymm[1].q[1] == 0x3333333333333333ULL);
+        assert(cpu.step() == ps4::StepResult::Ok);
+        assert(c.ymm[3].q[0] == 0x0000000500000000ULL);
+        c.ymm[7].q[0] = 0x0123456789ABCDEFULL;
+        assert(cpu.step() == ps4::StepResult::Ok);
+        assert(c.ymm[7].q[0] == 0x7);                                // bits 35:32 of xmm7
+        assert(cpu.step() == ps4::StepResult::Ok);
+        assert(c.ymm[5].q[0] == 0xDEADBEEFCAFEF00DULL);
+        assert(c.rip == code_addr + sizeof(code) - 1);
+        std::cout << "  ✓ SSE4a EXTRQ / INSERTQ verified\n";
+    }
+
+    // The main thread enters the eboot as if called: RSP = 16n - 8 with a return
+    // address at [RSP], and RDI pointing at {argc, argv[]} just above it. The
+    // entry's `push rbp; mov rbp, rsp` then leaves every frame 16-byte aligned,
+    // which compiled code relies on.
+    {
+        ps4::CpuExecutor cpu(memory, syscalls);
+        assert(cpu.setup_default_stack());
+        const auto& c = cpu.context();
+        assert(c.rsp % 16 == 8);
+        ps4::u64 ret = 1, argc = 0, argv0 = 0;
+        assert(memory.read_value(c.rsp, ret) && ret == 0);
+        assert(c.rdi == c.rsp + 8);
+        assert(memory.read_value(c.rdi, argc) && argc == 1);
+        assert(memory.read_value(c.rdi + 8, argv0) && argv0 != 0);
+        std::cout << "  ✓ entry stack alignment verified\n";
+    }
+
     // Test 1: Stack initialization
     {
         ps4::CpuExecutor cpu(memory, syscalls);
         assert(cpu.setup_default_stack());
-        assert(cpu.context().rsp % 16 == 0); // 16-byte aligned
+        assert(cpu.context().rsp % 16 == 8); // 16n - 8, as after a call
         assert(cpu.context().rsp > 0x1FFF00000ULL);
         assert(cpu.context().rsp <= ps4::GUEST_MEMORY_SIZE);
-        std::cout << "  ✓ Test 1: Stack allocated and 16-byte aligned\n";
+        std::cout << "  ✓ Test 1: Stack allocated with entry alignment\n";
     }
 
     // Test 2: NOP and HLT

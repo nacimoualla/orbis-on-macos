@@ -445,7 +445,14 @@ bool CpuExecutor::setup_default_stack(GuestAddr stack_base, GuestSize stack_size
     m_context.rsi = 0;
     m_context.rdx = 0;
 
-    m_context.rsp = sp;
+    // The PS4 entry point is an ordinary function, entry(params, exit_fn), that
+    // the system calls: on entry RSP is 16n - 8, with the return address at
+    // [RSP]. Entering with RSP 16-aligned put every main-thread frame 8 bytes off;
+    // compiled code relies on the alignment (inFAMOUS Second Son's BVH builder
+    // picks a child list with `or reg, 8` on an rbp-relative address, so it
+    // always picked the left one and built a corrupt tree it then looped on).
+    m_context.rsp = sp - 8;
+    m_memory.write_value(m_context.rsp, 0ULL);
     m_context.rbp = sp;
 
     // Standard x86_64 ELF TLS / TCB initial layout:
@@ -1667,6 +1674,18 @@ StepResult CpuExecutor::step() {
             return StepResult::Ok;
         }
 
+        // VLDDQU (VEX.F2.0F F0 /r): unaligned 128/256-bit load, memory source only.
+        if (vex_map == 1 && vex_op == 0xF0 && vex_pp == 3) {
+            auto m = decode_modrm(raw_code + cursor, 15 - cursor, next_ip_base_vex, vex_r, vex_x, vex_b, seg_override, m_context);
+            if (!m.valid || m.is_reg) return StepResult::IllegalInstruction;
+            const u8 dest = m.reg_id & 15;
+            CpuContext::YmmReg v{};
+            if (!m_memory.read_bytes(m.mem_addr, &v, vex_l ? 32 : 16)) return StepResult::MemoryFault;
+            m_context.ymm[dest] = v;
+            m_context.rip = start_rip + cursor + m.bytes_consumed;
+            return StepResult::Ok;
+        }
+
         // VMOVDQA / VMOVDQU (0x6F load, 0x7F store)
         if (vex_op == 0x6F) {
             auto m = decode_modrm(raw_code + cursor, 15 - cursor, next_ip_base_vex, vex_r, vex_x, vex_b, seg_override, m_context);
@@ -1753,6 +1772,23 @@ StepResult CpuExecutor::step() {
         }
 
         // VLDMXCSR / VSTMXCSR m32 (map 1, op 0xAE /2 /3)
+        // VZEROUPPER (VEX.128.0F 77) / VZEROALL (VEX.256.0F 77): no ModRM.
+        // Clears bits 255:128 (or all bits) of ymm0-15. Compilers emit it on
+        // the way out of AVX code; inFAMOUS's job workers hit it at 0x894882
+        // and died with "illegal instruction" mid-job, hanging the world load.
+        if (vex_map == 1 && vex_op == 0x77 && vex_pp == 0) {
+            for (auto& y : m_context.ymm) {
+                if (vex_l) {
+                    y = CpuContext::YmmReg{};
+                } else {
+                    y.q[2] = 0;
+                    y.q[3] = 0;
+                }
+            }
+            m_context.rip = start_rip + cursor;
+            return StepResult::Ok;
+        }
+
         if (vex_map == 1 && vex_op == 0xAE) {
             auto m = decode_modrm(raw_code + cursor, 15 - cursor, next_ip_base_vex, vex_r, vex_x, vex_b, seg_override, m_context);
             if (m.valid && !m.is_reg && ((m.reg_id & 7) == 2 || (m.reg_id & 7) == 3)) {
@@ -2156,12 +2192,25 @@ StepResult CpuExecutor::step() {
             const usize lanes = vex_l ? 2 : 1;
             for (usize lane = 0; lane < lanes; ++lane) {
                 const usize base = lane * 4;
-                float sum = 0.0f;
-                for (usize i = 0; i < 4; ++i) {
-                    if (imm8 & (0x10u << i)) {
-                        sum += m_context.ymm[src1].f[base + i] * src2.f[base + i];
+                // Hardware adds the products pairwise: (p0 + p1) + (p2 + p3),
+                // with masked-out products as +0.0. A NaN made from non-NaN
+                // inputs (inf - inf, 0 * inf) is x86's negative default NaN,
+                // not the host's positive one.
+                const auto x86 = [](float r, float a, float b) {
+                    if (r != r && a == a && b == b) {
+                        const u32 qnan = 0xFFC00000u;
+                        std::memcpy(&r, &qnan, sizeof r);
                     }
+                    return r;
+                };
+                float p[4];
+                for (usize i = 0; i < 4; ++i) {
+                    const float a = m_context.ymm[src1].f[base + i], b = src2.f[base + i];
+                    p[i] = (imm8 & (0x10u << i)) ? x86(a * b, a, b) : 0.0f;
                 }
+                const float lo = x86(p[0] + p[1], p[0], p[1]);
+                const float hi = x86(p[2] + p[3], p[2], p[3]);
+                const float sum = x86(lo + hi, lo, hi);
                 for (usize i = 0; i < 4; ++i) {
                     res.f[base + i] = (imm8 & (1u << i)) ? sum : 0.0f;
                 }
@@ -5289,7 +5338,15 @@ StepResult CpuExecutor::step() {
             m_context.rip = start_rip + cursor + m.bytes_consumed;
             return StepResult::Ok;
         }
-                // 0x0F 0x6F (MOVDQA/MOVDQU load), 0x0F 0x7F (MOVDQA/MOVDQU store)
+        // F2 0F F0: LDDQU xmm, m128 (unaligned load; bits 255:128 untouched).
+        if (op1 == 0xF0 && rep_prefix == 0xF2) {
+            auto m = decode_modrm(raw_code + cursor, 15 - cursor, next_ip_base_0f, rex_r, rex_x, rex_b, seg_override, m_context);
+            if (!m.valid || m.is_reg) return StepResult::IllegalInstruction;
+            if (!m_memory.read_bytes(m.mem_addr, &m_context.ymm[m.reg_id & 15], 16)) return StepResult::MemoryFault;
+            m_context.rip = start_rip + cursor + m.bytes_consumed;
+            return StepResult::Ok;
+        }
+        // 0x0F 0x6F (MOVDQA/MOVDQU load), 0x0F 0x7F (MOVDQA/MOVDQU store)
         if (op1 == 0x6F) {
             auto m = decode_modrm(raw_code + cursor, 15 - cursor, next_ip_base_0f, rex_r, rex_x, rex_b, seg_override, m_context);
             if (!m.valid) return StepResult::IllegalInstruction;
@@ -5607,6 +5664,54 @@ StepResult CpuExecutor::step() {
                 set_gpr32(m_context, reg, __builtin_bswap32(static_cast<u32>(get_gpr64(m_context, reg))));
             }
             m_context.rip = start_rip + cursor;
+            return StepResult::Ok;
+        }
+
+        // AMD SSE4a bit-field extract/insert (the PS4's Jaguar CPU has them):
+        //   66 0F 79 /r        EXTRQ   xmm1, xmm2         len = xmm2[5:0],  idx = xmm2[13:8]
+        //   66 0F 78 /0 ib ib  EXTRQ   xmm1, len, idx     (xmm1 in ModRM.rm)
+        //   F2 0F 79 /r        INSERTQ xmm1, xmm2         len = xmm2[69:64], idx = xmm2[77:72]
+        //   F2 0F 78 /r ib ib  INSERTQ xmm1, xmm2, len, idx
+        // A length of 0 means 64. Only the low quadword is defined; bits 127:64
+        // of the destination are left as they were. They used to fall into the
+        // generic "skip as NOP" path below: inFAMOUS Second Son unpacks its
+        // compressed animation keys with EXTRQ, every bone matrix came out NaN,
+        // and a NaN-driven light-probe walk in the vertex shader kept the GPU
+        // busy for ~15 s per draw (the whole Mac stalled).
+        if ((op1 == 0x78 || op1 == 0x79) && (rep_prefix == 0xF2 || operand_size_16)) {
+            auto m = decode_modrm(raw_code + cursor, 15 - cursor, next_ip_base_0f, rex_r, rex_x, rex_b, seg_override, m_context);
+            if (!m.valid || !m.is_reg) return StepResult::IllegalInstruction;
+            const bool insert = rep_prefix == 0xF2;
+            usize imm_bytes = 0;
+            u32 len = 0, idx = 0;
+            CpuContext::YmmReg* dst = nullptr;
+            const CpuContext::YmmReg* src = nullptr;
+            if (op1 == 0x78) {
+                if (!insert && (m.reg_id & 7) != 0) return StepResult::IllegalInstruction;
+                imm_bytes = 2;
+                len = raw_code[cursor + m.bytes_consumed] & 63u;
+                idx = raw_code[cursor + m.bytes_consumed + 1] & 63u;
+                if (insert) {
+                    dst = &m_context.ymm[m.reg_id & 15];
+                    src = &m_context.ymm[m.rm_id & 15];
+                } else {
+                    dst = &m_context.ymm[m.rm_id & 15];
+                }
+            } else {
+                dst = &m_context.ymm[m.reg_id & 15];
+                src = &m_context.ymm[m.rm_id & 15];
+                const u64 ctl = insert ? src->q[1] : src->q[0];
+                len = static_cast<u32>(ctl & 63u);
+                idx = static_cast<u32>((ctl >> 8) & 63u);
+            }
+            const u64 mask = len == 0 ? ~0ULL : ((1ULL << len) - 1);
+            const u64 field_src = insert ? src->q[0] : 0;   // read before dst may alias src
+            if (insert) {
+                dst->q[0] = (dst->q[0] & ~(mask << idx)) | ((field_src & mask) << idx);
+            } else {
+                dst->q[0] = (dst->q[0] >> idx) & mask;
+            }
+            m_context.rip = start_rip + cursor + m.bytes_consumed + imm_bytes;
             return StepResult::Ok;
         }
 

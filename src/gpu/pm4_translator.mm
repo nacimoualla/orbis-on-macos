@@ -1,4 +1,7 @@
 #import <Metal/Metal.h>
+#include <atomic>
+#include <functional>
+#include <thread>
 #include <simd/simd.h>
 #include "ps4/memory.hpp"
 #include "ps4/pm4_translator.hpp"
@@ -81,6 +84,8 @@ struct Pm4Translator::Impl {
 
     GuestAddr indirect_base_addr{0};
     GuestAddr gnm_base_addr{0};
+    // End-of-pipe label writes queued to run when the GPU completes.
+    std::atomic<int> pending_label_writes{0};
     GuestAddr last_dma_dst_addr{0};
     GuestAddr last_dma_src_addr{0};
     usize last_dma_size{0};
@@ -1426,6 +1431,7 @@ bool Pm4Translator::Impl::render_indexed_mesh(GuestAddr idx_addr, u32 idx_count,
         }];
 
         id<MTLBuffer> uniform_buf = [device newBufferWithBytes:&uniforms length:sizeof(uniforms) options:MTLResourceStorageModeShared];
+        if (metal) metal->note_transient_bytes(16384 + ((static_cast<u64>(vtx_buf.length) + 16383) & ~u64{16383}));
         [enc setVertexBuffer:vtx_buf offset:0 atIndex:0];
         [enc setVertexBuffer:uniform_buf offset:0 atIndex:1];
         [enc setFragmentBuffer:uniform_buf offset:0 atIndex:1];
@@ -1702,6 +1708,7 @@ bool Pm4Translator::Impl::render_auto_mesh(u32 vtx_count, PrimitiveType prim_typ
         }];
 
         id<MTLBuffer> uniform_buf = [device newBufferWithBytes:&uniforms length:sizeof(uniforms) options:MTLResourceStorageModeShared];
+        if (metal) metal->note_transient_bytes(16384 + ((static_cast<u64>(vtx_buf.length) + 16383) & ~u64{16383}));
         [enc setVertexBuffer:vtx_buf offset:0 atIndex:0];
         [enc setVertexBuffer:uniform_buf offset:0 atIndex:1];
         [enc setFragmentBuffer:uniform_buf offset:0 atIndex:1];
@@ -1974,6 +1981,21 @@ bool Pm4Translator::execute_auto_draw(u32 vtx_count, PrimitiveType prim_type, i3
 bool Pm4Translator::execute_packet(const Pm4Packet& packet) {
     if (!m_impl) return false;
     m_impl->packets_processed++;
+    // A packet that writes guest memory from the command stream (labels,
+    // WRITE_DATA, DMA) makes earlier draw snapshots stale for later draws.
+    struct SnapshotInvalidate {
+        Impl* im;
+        bool on;
+        ~SnapshotInvalidate() {
+            if (on && im->gcn_cache) im->gcn_cache->invalidate_snapshots();
+        }
+    } snapshot_invalidate{m_impl.get(), packet.header.type == Pm4PacketType::Type3 &&
+                                            (packet.header.opcode == IT_WRITE_DATA || packet.header.opcode == IT_DMA_DATA ||
+                                             packet.header.opcode == IT_CP_DMA || packet.header.opcode == IT_COPY_DATA ||
+                                             packet.header.opcode == IT_ATOMIC_MEM ||
+                                             packet.header.opcode == IT_EVENT_WRITE_EOP ||
+                                             packet.header.opcode == IT_EVENT_WRITE_EOS ||
+                                             packet.header.opcode == IT_RELEASE_MEM)};
     if (m_impl->metal && m_impl->metal->frame_in_progress()) {
         m_impl->frame_stats.packets++;
     }
@@ -2088,10 +2110,29 @@ bool Pm4Translator::execute_packet(const Pm4Packet& packet) {
                          (unsigned long long)addr);
             return true;
         }
-        if (bytes == 4) {
-            st.memory->write_value<u32>(addr, static_cast<u32>(value));
+        // An end-of-pipe write lands when the GPU has finished the work in
+        // front of it, as on hardware. Writing it here, at translation time,
+        // told the guest its GPU work was done before Metal had run it: a game
+        // that then reads GPU results (inFAMOUS Second Son) read garbage.
+        // The value is taken at completion too (DATA_SEL 3/4 timestamps).
+        u8* host = st.memory->to_host_ptr<u8>(addr);
+        const bool clock = data_sel == 3 || data_sel == 4;
+        auto store = [host, bytes, value, clock]() {
+            const u64 v = clock ? static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                       std::chrono::steady_clock::now().time_since_epoch()).count()) / 10u
+                                : value;
+            if (bytes == 4) __atomic_store_n(reinterpret_cast<u32*>(host), static_cast<u32>(v), __ATOMIC_RELEASE);
+            else __atomic_store_n(reinterpret_cast<u64*>(host), v, __ATOMIC_RELEASE);
+        };
+        if (st.metal && st.metal->frame_in_progress()) {
+            ++st.pending_label_writes;
+            Impl* im = &st;
+            st.metal->run_after_gpu([store, im]() {
+                store();
+                im->pending_label_writes.fetch_sub(1, std::memory_order_release);
+            });
         } else {
-            st.memory->write_value<u64>(addr, value);
+            store();
         }
         return true;
     };
@@ -2801,6 +2842,15 @@ bool Pm4Translator::execute_packet(const Pm4Packet& packet) {
                 u32 cur = 0;
                 st.memory->read_value(poll_addr, cur);
                 if (passes(cur)) return true;
+                // The value may be an end-of-pipe label still waiting for the
+                // GPU (written on completion): run the queued work and re-check.
+                if (st.metal && st.pending_label_writes.load(std::memory_order_acquire) > 0) {
+                    st.metal->flush_and_wait_idle();
+                    for (int spin = 0; spin < 2000 && st.pending_label_writes.load(std::memory_order_acquire) > 0; ++spin)
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    cur = __atomic_load_n(st.memory->to_host_ptr<u32>(poll_addr), __ATOMIC_ACQUIRE);
+                    if (passes(cur)) return true;
+                }
                 // The command processor executes the stream synchronously on
                 // the submitting thread, so a wait that is not yet satisfied
                 // can never be satisfied by a later packet of this stream. The
@@ -3098,6 +3148,17 @@ bool Pm4Translator::execute_packet(const Pm4Packet& packet) {
     return true;
 }
 
+void Pm4Translator::run_after_gpu(std::function<void()> fn) {
+    if (m_impl && m_impl->metal && m_impl->metal->frame_in_progress()) m_impl->metal->run_after_gpu(std::move(fn));
+    else if (fn) fn();
+}
+
+void Pm4Translator::flush_gpu_work() {
+    if (!m_impl || !m_impl->metal) return;
+    std::lock_guard<std::recursive_mutex> frame_lock(m_impl->frame_mutex);
+    if (m_impl->metal->frame_in_progress()) m_impl->metal->flush_work();
+}
+
 usize Pm4Translator::execute_command_buffer(GuestAddr dcb_gpu_addr, usize size_bytes) {
     if (!m_impl || !m_impl->memory || dcb_gpu_addr == 0 || size_bytes < sizeof(u32)) {
         return 0;
@@ -3106,6 +3167,8 @@ usize Pm4Translator::execute_command_buffer(GuestAddr dcb_gpu_addr, usize size_b
     if (!m_impl->memory->is_valid_address(dcb_gpu_addr, size_bytes)) {
         return 0;
     }
+    // The guest may have rewritten memory since the last command buffer.
+    if (m_impl->gcn_cache) m_impl->gcn_cache->invalidate_snapshots();
 
     const u32* live_dwords = m_impl->memory->to_host_ptr<u32>(dcb_gpu_addr);
     if (!live_dwords) return 0;

@@ -84,6 +84,11 @@ public:
     bool encode_dispatch(void* compute_encoder, const GcnComputeRequest& req,
                          std::string* why = nullptr);
 
+    /// Forget the draw snapshots taken so far: the command stream has just
+    /// written guest memory (labels, WRITE_DATA, DMA), so later draws in the
+    /// same command buffer must copy their ranges again.
+    void invalidate_snapshots() noexcept;
+
     [[nodiscard]] const GcnPipelineStats& stats() const noexcept;
     [[nodiscard]] static bool enabled_by_env() noexcept;
 

@@ -110,6 +110,44 @@ public:
     /// Run `fn` once the GPU has finished the work encoded so far (on a Metal
     /// completion thread), or now when no frame is open.
     void run_after_gpu(std::function<void()> fn);
+    /// Commit the work recorded so far (the frame continues in a new command
+    /// buffer), so the GPU starts it and its completion handlers will run.
+    void flush_work();
+    /// flush_work(), then wait until the GPU has finished everything committed.
+    void flush_and_wait_idle();
+
+    /// Per-draw GPU allocations (vertex/constant snapshots, index and uniform
+    /// buffers) live until the command buffer that uses them completes. Draw
+    /// code reports their size here; once a frame has accumulated enough, the
+    /// next draw commits the work so far and continues in a new command buffer.
+    void note_transient_bytes(u64 bytes) noexcept;
+
+    /// A slice of shared GPU memory valid until the command buffer recording
+    /// the current draw completes; write it through `ptr` and bind `buffer`
+    /// at `offset`. Counts toward the split threshold like
+    /// note_transient_bytes. `buffer` is an id<MTLBuffer>; null on failure.
+    struct TransientSlice {
+        void* buffer{nullptr};
+        u64 offset{0};
+        u8* ptr{nullptr};
+    };
+    TransientSlice transient_alloc(u64 size, u64 align = 256);
+
+    /// Reserve [base, base+size) of guest address space for draw snapshots
+    /// (guest_snapshot_alloc). Must be memory the guest never uses.
+    void set_guest_snapshot_region(u64 base, u64 size);
+    /// A guest address in the snapshot region valid until the command buffer
+    /// recording the current draw completes; 0 when none is available.
+    u64 guest_snapshot_alloc(u64 size, u64 align = 16);
+    /// Changes whenever the open command buffer is committed.
+    [[nodiscard]] u64 command_buffer_epoch() const noexcept;
+
+    /// PS4_GPU_DRAW_TIMING=1: submit the draw just encoded on its own, wait
+    /// for it, and log it with `label` if the GPU took longer than
+    /// PS4_GPU_DRAW_TIMING_MS (default 20). Slow; for finding expensive draws.
+    /// Returns the draw's GPU time in milliseconds (0 when not timed).
+    double time_draw(const char* label);
+    [[nodiscard]] static bool draw_timing_enabled() noexcept;
     [[nodiscard]] void* color_target_texture(u32 slot) const noexcept;
 
     /// Read back pixel from a specific color target (or main framebuffer if key == 0)
@@ -142,6 +180,7 @@ public:
     [[nodiscard]] void* raw_framebuffer() const noexcept;
 
 private:
+    void split_if_needed(bool at_pass_boundary);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };

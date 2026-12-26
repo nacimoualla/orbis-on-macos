@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include "ps4/common.hpp"
 #include "ps4/gpu_ring_buffer.hpp"
 #include "ps4/metal_backend.hpp"
@@ -61,6 +62,11 @@ public:
     bool execute_packet(const Pm4Packet& packet);
 
     /// Execute raw command buffer at guest virtual address
+    /// Run `fn` once the GPU has finished the work recorded so far (now, if
+    /// no frame is being recorded). End-of-pipe interrupts go through this.
+    void run_after_gpu(std::function<void()> fn);
+    /// Commit the work recorded so far so the GPU starts it now.
+    void flush_gpu_work();
     usize execute_command_buffer(GuestAddr dcb_gpu_addr, usize size_bytes);
 
     /// Drain and execute all pending packets in ring buffer

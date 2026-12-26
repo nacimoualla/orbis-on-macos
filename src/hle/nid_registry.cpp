@@ -5,7 +5,9 @@
 #include "ps4/nid_registry.hpp"
 #include "ps4/np_trophy.hpp"
 #include "ps4/guest_libc_blob.hpp"
+#include "ps4/h264_decoder.hpp"
 #include "ps4/pm4_translator.hpp"
+#include "ps4/psarc.hpp"
 #include "ps4/save_data.hpp"
 #include "ps4/syscall_table.hpp"
 #include "ps4/thread.hpp"
@@ -36,6 +38,7 @@ static bool pm4_verbose() {
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -52,108 +55,128 @@ namespace {
 
 // Compact 8GB PS4 Memory Map for 16GB MacBook Air M4:
 // 0x000000000 - 0x004000000 (0 - 64 MB)    : ELF segments + trampolines
-// 0x004000000 - 0x020000000 (64 - 512 MB)  : Main stack (0x1ffffff00)
+// 0x004000000 - 0x020000000 (64 - 512 MB)  : Modules, mmap arena
 // 0x020000000 - 0x040000000 (512 MB - 1 GB): Guest libc heap (malloc/memalign)
-// 0x040000000 - 0x1C0000000 (1 GB - 7 GB)  : Direct Memory (ALLOC_GFX / ONION / GARLIC)
-// 0x1C0000000 - 0x200000000 (7 GB - 8 GB)  : Worker thread stacks (downward from 0x1d0000000)
-std::atomic<GuestAddr> g_guest_heap_current{0x20000000ULL};   // 512 MB mark
+// 0x040000000 - 0x17C000000 (1 GB - ~6 GB) : Direct memory (kDirectMemorySize, mapped 1:1)
+// 0x180000000 - 0x1C0000000 (6 GB - 7 GB)  : mspace heap (sceLibcMspaceMemalign/Reallocalign)
+// 0x1C0000000 - 0x1D0000000                : Worker thread stacks (downward from 0x1d0000000)
+// 0x1FFF00000 - 0x200000000                : Main thread stack + TLS
 std::atomic<GuestAddr> g_direct_phys_current{0x40000000ULL};  // 1 GB mark
 
-// The libc heap: a bump pointer plus size-keyed free lists. There are no block
-// headers (realloc and free look sizes up here instead), and freed blocks are
-// reused best-fit: with free() a no-op a long session walked the bump pointer
-// into the 1 GB ceiling and every later malloc returned NULL.
+// What sceKernelGetDirectMemorySize reports: the 5056 MB a retail PS4 gives a
+// game. inFAMOUS Second Son allocates "total - used - 64 KB" as its last pool;
+// with the stub's 0 that came out negative and wrapped the allocator.
+constexpr GuestSize kDirectMemorySize = 0x13C000000ULL;
+constexpr GuestAddr kDirectMemoryBase = 0x40000000ULL;
+constexpr GuestAddr kDirectMemoryEnd = kDirectMemoryBase + kDirectMemorySize;  // 0x17C000000
+
+// A guest heap: a bump pointer under a ceiling plus size-keyed free lists.
+// There are no block headers (realloc and free look sizes up here instead),
+// and freed blocks are reused best-fit: with free() a no-op a long session
+// walked the bump pointer into the ceiling and every later malloc returned
+// NULL. One mutex guards everything; guest threads allocate concurrently.
 //
-// All three are leaked on purpose: guest threads keep allocating while the host
-// tears down at exit, and a destroyed mutex throws "mutex lock failed: Invalid
-// argument" out of bump_alloc (Flappy's Unity workers do this through the
+// Instances are leaked on purpose: guest threads keep allocating while the
+// host tears down at exit, and a destroyed mutex throws "mutex lock failed:
+// Invalid argument" out of alloc (Flappy's Unity workers do this through the
 // sceLibcMspace* handlers).
-static std::mutex& s_heap_sizes_mtx = *new std::mutex;                                   // guards everything below
-static auto& s_heap_sizes = *new std::unordered_map<GuestAddr, GuestSize>;              // live block -> size
-static auto& s_heap_free = *new std::multimap<GuestSize, GuestAddr>;                    // size -> free block
+struct GuestHeap {
+    const char* name;
+    GuestAddr cur;
+    GuestAddr end;
+    std::mutex mtx;
+    std::unordered_map<GuestAddr, GuestSize> sizes;  // live block -> size
+    std::multimap<GuestSize, GuestAddr> free_blocks; // size -> free block
 
-// Hard ceiling for the CPU heap. The memory map reserves 0x20000000-0x40000000
-// for the guest libc heap and 0x40000000-0x1C0000000 for direct (Garlic/ONION)
-// memory; an unbounded bump allocator walks straight through that boundary and
-// silently overwrites GPU buffers with heap contents. See mspace_alloc below.
-static constexpr GuestAddr kCpuHeapEnd = 0x40000000ULL;
+    GuestHeap(const char* n, GuestAddr base, GuestAddr limit) : name(n), cur(base), end(limit) {}
 
-// Round to 16 bytes up to 4 KB, then to eighths of the size's power of two,
-// so a freed block fits later requests of about the same size.
-inline GuestSize heap_round(GuestSize size) {
-    if (size <= 4096) return (std::max<GuestSize>(size, 1) + 15) & ~GuestSize{15};
-    const unsigned shift = 63u - static_cast<unsigned>(__builtin_clzll(size)) - 3u;
-    const GuestSize gran = GuestSize{1} << shift;
-    return (size + gran - 1) & ~(gran - 1);
-}
+    // Round to 16 bytes up to 4 KB, then to eighths of the size's power of
+    // two, so a freed block fits later requests of about the same size.
+    static GuestSize round(GuestSize size) {
+        if (size <= 4096) return (std::max<GuestSize>(size, 1) + 15) & ~GuestSize{15};
+        const unsigned shift = 63u - static_cast<unsigned>(__builtin_clzll(size)) - 3u;
+        const GuestSize gran = GuestSize{1} << shift;
+        return (size + gran - 1) & ~(gran - 1);
+    }
 
-inline GuestAddr bump_alloc(GuestSize size, GuestSize align = 16) {
-    if (align < 16) align = 16;
-    const GuestSize rs = heap_round(size);
-    std::lock_guard<std::mutex> lock(s_heap_sizes_mtx);
-    // Reuse a free block of this size class (up to 25% larger) if one is
-    // suitably aligned.
-    int tries = 0;
-    for (auto it = s_heap_free.lower_bound(rs); it != s_heap_free.end() && it->first <= rs + rs / 4 && tries < 64;
-         ++it, ++tries) {
-        if ((it->second & (align - 1)) != 0) continue;
-        const GuestAddr p = it->second;
-        s_heap_sizes[p] = it->first;
-        s_heap_free.erase(it);
+    GuestAddr alloc(GuestSize size, GuestSize align) {
+        if (align < 16) align = 16;
+        if (size > end) return 0;
+        const GuestSize rs = round(size);
+        std::lock_guard<std::mutex> lock(mtx);
+        // Reuse a free block of this size class (up to 25% larger) if one is
+        // suitably aligned.
+        int tries = 0;
+        for (auto it = free_blocks.lower_bound(rs); it != free_blocks.end() && it->first <= rs + rs / 4 && tries < 64;
+             ++it, ++tries) {
+            if ((it->second & (align - 1)) != 0) continue;
+            const GuestAddr p = it->second;
+            sizes[p] = it->first;
+            free_blocks.erase(it);
+            return p;
+        }
+        const GuestAddr p = (cur + align - 1) & ~(align - 1);
+        if (p > end || rs > end - p) {
+            std::fprintf(stderr, "[heap] %s heap exhausted: need %llu at 0x%llx, ceiling 0x%llx\n", name,
+                         (unsigned long long)size, (unsigned long long)p, (unsigned long long)end);
+            return 0;
+        }
+        cur = p + rs;
+        sizes[p] = rs;
         return p;
     }
-    const GuestAddr cur = g_guest_heap_current.load();
-    const GuestAddr p = (cur + align - 1) & ~(align - 1);
-    if (p + rs > kCpuHeapEnd) {
-        std::fprintf(stderr, "[heap] CPU heap exhausted: need %llu at 0x%llx, ceiling 0x%llx\n",
-                     (unsigned long long)size, (unsigned long long)p,
-                     (unsigned long long)kCpuHeapEnd);
-        return 0;
+
+    // 0 if this heap did not hand out `ptr` (or it was freed).
+    GuestSize size_of(GuestAddr ptr) {
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = sizes.find(ptr);
+        return it == sizes.end() ? 0 : it->second;
     }
-    g_guest_heap_current.store(p + rs);
-    s_heap_sizes[p] = rs;
-    return p;
-}
 
-inline GuestSize bump_size_of(GuestAddr ptr) {
-    std::lock_guard<std::mutex> lock(s_heap_sizes_mtx);
-    auto it = s_heap_sizes.find(ptr);
-    return it == s_heap_sizes.end() ? 0 : it->second;
-}
+    // Return a block to the free lists; false if it is not a live block here.
+    bool release(GuestAddr ptr) {
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = sizes.find(ptr);
+        if (it == sizes.end()) return false;
+        free_blocks.emplace(it->second, ptr);
+        sizes.erase(it);
+        return true;
+    }
+};
 
-// Return a block to the free lists. Pointers this heap did not hand out
-// (mspace, mmap, module data) and double frees are ignored.
-inline void heap_free(GuestAddr ptr) {
-    if (ptr == 0) return;
-    std::lock_guard<std::mutex> lock(s_heap_sizes_mtx);
-    auto it = s_heap_sizes.find(ptr);
-    if (it == s_heap_sizes.end()) return;
-    s_heap_free.emplace(it->second, ptr);
-    s_heap_sizes.erase(it);
-}
+// The libc heap (malloc, memalign, sceLibcMspaceMalloc/Calloc). The memory map
+// reserves 0x20000000-0x40000000 for it and 0x40000000 up for direct memory;
+// an unbounded bump allocator walks straight through that boundary and
+// silently overwrites GPU buffers with heap contents.
+static GuestHeap& s_cpu_heap = *new GuestHeap("CPU", 0x20000000ULL, 0x40000000ULL);
 
 // Unity's PS4 resource allocator (sceLibcMspaceMemalign) asks for hundreds of
 // megabytes of Garlic/ONION memory and treats the result as a GPU buffer: it
-// copies shader binaries there and parses their headers. Served from the shared
-// CPU bump pointer it walked from 0x20100000 to 0x5A7A8C20 -- straight through
-// 0x40000000 -- so ~1.6 GB of heap landed on top of the direct-memory window,
-// first block inside it at 0x40770000. Unity then parsed a header full of heap
-// pointers ("shaderBinarySize %u is not equal to Program size %ld", sizes that
-// were really 0x5E020D58 and a sum of 16-byte entry counts read from pointers),
-// fell into a table walk with a 1.5-billion trip count and never presented a
-// frame. Give these allocations their own arena above the direct-memory region
-// so CPU heap and GPU memory can never alias.
-// Direct memory runs 0x40000000..0x15B800000 in a 60 s run (one 4.5 GB
-// allocation plus a 128 KB one), so the arena starts just above it and has the
-// 0x160000000..0x200000000 remainder of the 8 GB space to itself.
-static std::atomic<GuestAddr> g_mspace_current{0x160000000ULL};
+// copies shader binaries there and parses their headers. Served from the CPU
+// heap it walked through 0x40000000 into the direct-memory window, and Unity
+// parsed a header full of heap pointers and never presented a frame. So these
+// blocks have their own heap above direct memory and below the thread stacks.
+// It used to be a bare bump pointer starting inside direct memory
+// (0x160000000), updated with a separate load and store (two threads could get
+// the same block) and never reusing freed blocks: inFAMOUS Second Son makes
+// ~80k aligned allocations and corrupted its own objects and thread stacks.
+static GuestHeap& s_mspace_heap = *new GuestHeap("mspace", 0x180000000ULL, 0x1C0000000ULL);
 
-inline GuestAddr mspace_alloc(GuestSize size, GuestSize align) {
-    if (size == 0) size = 1;
-    if (align == 0) align = 16;
-    const GuestAddr p = (g_mspace_current.load() + align - 1) & ~(align - 1);
-    g_mspace_current.store(p + size);
-    return p;
+inline GuestAddr bump_alloc(GuestSize size, GuestSize align = 16) { return s_cpu_heap.alloc(size, align); }
+
+inline GuestAddr mspace_alloc(GuestSize size, GuestSize align) { return s_mspace_heap.alloc(size, align); }
+
+// Size of a live block from either heap, 0 if unknown.
+inline GuestSize bump_size_of(GuestAddr ptr) {
+    if (const GuestSize n = s_cpu_heap.size_of(ptr)) return n;
+    return s_mspace_heap.size_of(ptr);
+}
+
+// Return a block to whichever heap handed it out. Pointers neither heap gave
+// out (mmap, module data) and double frees are ignored.
+inline void heap_free(GuestAddr ptr) {
+    if (ptr == 0) return;
+    if (!s_cpu_heap.release(ptr)) s_mspace_heap.release(ptr);
 }
 
 // Anonymous/file mmap arena for loaded modules (mono-ps4.prx's GC maps its heap
@@ -219,9 +242,25 @@ inline VirtualFileSystem& get_vfs() {
     return *g_vfs;
 }
 
+// ScePthreadMutexattr is an opaque pointer-sized object. scePthreadMutexattrInit
+// stores this tag plus the mutex type in it, so scePthreadMutexInit can create
+// the right kind of mutex. Types: 1 error-check, 2 recursive, 3 normal,
+// 4 adaptive. Untagged or 0 keeps the old default, recursive.
+constexpr u64 kMutexAttrTag = 0x4D41545452000000ULL;
+static bool sce_mutex_attr_recursive(MemoryManager& mem, GuestAddr attr_ptr) {
+    u64 v = 0;
+    if (attr_ptr == 0 || !mem.is_valid_address(attr_ptr, sizeof(u64)) || !mem.read_value(attr_ptr, v)) return true;
+    if ((v & ~0xFFULL) != kMutexAttrTag) return true;
+    const u32 type = static_cast<u32>(v & 0xFF);
+    return !(type == 1 || type == 3 || type == 4);
+}
+static u64 sce_kernel_errno(int e) {
+    return e == 0 ? 0 : (0x80020000ULL | static_cast<u64>(e));
+}
+
 // Fios2 file handle tracking
 struct FiosFile {
-    std::unique_ptr<std::ifstream> stream;
+    std::unique_ptr<std::istream> stream;  // host file, or an entry inside a mounted archive
     u64 size{0};
     u64 offset{0};
     std::string path;
@@ -229,11 +268,69 @@ struct FiosFile {
 static std::unordered_map<i32, FiosFile> s_fios_files;
 static i32 s_next_fios_fd = 200;
 
+// Archives mounted with sceFiosArchiveMount. Paths under a mount point are
+// served from the archive before the host file system, newest mount first.
+struct FiosMount {
+    std::string point;  // guest path, no trailing '/'
+    std::shared_ptr<PsarcArchive> archive;
+    i32 fh{0};
+};
+static std::mutex s_fios_mount_mtx;
+static std::vector<FiosMount> s_fios_mounts;
+static i32 s_next_fios_archive_fh = 0x4000;
+// Error reported for a failed archive op. The exact SCE_FIOS_ERROR_* code is
+// unverified; the callers seen so far only test it against zero.
+constexpr i32 kFiosArchiveError = static_cast<i32>(0x80820002);
+
+// Visit, newest first, each mounted archive whose mount point contains
+// `path`, with `path` relative to it ("/x/y"), until `fn` returns true.
+// Several archives can share one mount point (inFAMOUS mounts all of its
+// psarcs at /in_archive), so callers must not stop at the first cover.
+template <typename Fn>
+static bool fios_for_each_mount(const char* path, Fn&& fn) {
+    if (path == nullptr) return false;
+    const std::string_view p(path);
+    std::vector<std::pair<std::shared_ptr<PsarcArchive>, std::string>> hits;
+    {
+        std::lock_guard<std::mutex> lock(s_fios_mount_mtx);
+        for (auto it = s_fios_mounts.rbegin(); it != s_fios_mounts.rend(); ++it) {
+            const std::string& m = it->point;
+            if (p.size() < m.size() || strncasecmp(p.data(), m.data(), m.size()) != 0) continue;
+            if (p.size() > m.size() && p[m.size()] != '/' && !m.empty()) continue;
+            std::string inner(p.substr(m.size()));
+            hits.emplace_back(it->archive, inner.empty() ? std::string("/") : std::move(inner));
+        }
+    }
+    for (auto& [ar, inner] : hits) {
+        if (fn(ar, inner)) return true;
+    }
+    return false;
+}
+
+// A file inside a mounted archive, if `path` names one.
+static std::shared_ptr<PsarcArchive> fios_archive_file(const char* path, const PsarcArchive::Entry*& entry) {
+    std::shared_ptr<PsarcArchive> found;
+    entry = nullptr;
+    fios_for_each_mount(path, [&](const std::shared_ptr<PsarcArchive>& ar, const std::string& inner) {
+        entry = ar->find(inner);
+        if (entry) found = ar;
+        return entry != nullptr;
+    });
+    return found;
+}
+
+static bool fios_archive_dir(const char* path) {
+    return fios_for_each_mount(path, [](const std::shared_ptr<PsarcArchive>& ar, const std::string& inner) {
+        return ar->is_directory(inner);
+    });
+}
+
 // Async FIOS2 operations. sceFiosFHOpen returns an SceFiosOp id (never SCE_OK)
 // so the engine's async layer can track it. The open completes inside the call,
 // so each op is recorded as done with the error it finished with.
 struct FiosOp {
     i32 error{0};
+    i64 actual{0};  // bytes transferred, for sceFiosOpGetActualCount
 };
 static std::unordered_map<u64, FiosOp> s_fios_ops;
 static u64 s_next_fios_op = 0x10000;
@@ -245,6 +342,22 @@ static i64 fios_open_file_handle(const char* tag, MemoryManager& mem, GuestAddr 
                            ? mem.to_host_ptr<char>(path_addr) : nullptr;
     if (!path) {
         return -1;
+    }
+    const PsarcArchive::Entry* entry = nullptr;
+    if (auto ar = fios_archive_file(path, entry)) {
+        const i32 fd = s_next_fios_fd++;
+        s_fios_files[fd] = FiosFile{
+            .stream = ar->open_entry(*entry),
+            .size = entry->size,
+            .offset = 0,
+            .path = path
+        };
+        if (pfh_addr != 0 && mem.is_valid_address(pfh_addr, sizeof(i32))) {
+            mem.write_value(pfh_addr, fd);
+        }
+        std::fprintf(stderr, "[FIOS2] %s('%s' in archive %s) -> handle %d (size=%llu)\n",
+                     tag, path, ar->path().filename().c_str(), fd, (unsigned long long)entry->size);
+        return SCE_OK;
     }
     auto& vfs = get_vfs();
     auto resolved = vfs.resolve_path(path);
@@ -276,6 +389,71 @@ static i64 fios_open_file_handle(const char* tag, MemoryManager& mem, GuestAddr 
     std::fprintf(stderr, "[FIOS2] %s('%s' -> '%s') -> handle %d (size=%llu) written to 0x%llx\n",
                  tag, path, resolved->c_str(), fd, (unsigned long long)sz, (unsigned long long)pfh_addr);
     return SCE_OK;
+}
+
+// Call guest code at `entry` (SysV: rdi, rsi, rdx, rcx) to completion on the
+// calling thread's executor, nested inside the current HLE call, as exception
+// delivery does. It returns through a HLT sentinel; the caller's context is
+// restored afterwards. False when no executor is active or the code stopped
+// before returning.
+static bool call_guest_sysv(MemoryManager& mem, GuestAddr entry, u64 a0, u64 a1, u64 a2, u64 a3, u64& ret) {
+    CpuExecutor* ex = current_executor();
+    if (ex == nullptr || entry == 0) return false;
+    static const GuestAddr s_sentinel = [&mem] {
+        const GuestAddr p = bump_alloc(16, 16);
+        const u8 hlt = 0xF4;
+        if (p != 0) mem.write_bytes(p, &hlt, 1);
+        return p;
+    }();
+    if (s_sentinel == 0) return false;
+    const CpuContext saved = ex->context();
+    CpuContext& c = ex->context();
+    const GuestAddr sp = ((saved.rsp - 512) & ~GuestAddr{0xF}) - 8;  // below the red zone
+    mem.write_value(sp, s_sentinel);
+    c.rsp = sp;
+    c.rip = entry;
+    c.rdi = a0;
+    c.rsi = a1;
+    c.rdx = a2;
+    c.rcx = a3;
+    bool returned = false;
+    for (int i = 0; i < 100000; ++i) {
+        const RunResult rr = ex->run(200000);
+        if (c.rip == s_sentinel || c.rip == s_sentinel + 1) {
+            returned = true;
+            break;
+        }
+        if (rr.status != StepResult::Ok && rr.status != StepResult::Syscall) {
+            std::fprintf(stderr, "[HLE] guest call 0x%llx stopped at RIP=0x%llx (%s)\n",
+                         (unsigned long long)entry, (unsigned long long)c.rip,
+                         step_result_to_string(rr.status).data());
+            break;
+        }
+    }
+    ret = c.rax;
+    ex->context() = saved;
+    return returned;
+}
+
+// Async FIOS2 completion. Every async call takes a SceFiosOpAttr* first:
+//   +0x00 deadline, +0x08 SceFiosOpCallback, +0x10 callback context.
+// The callback is int cb(void* ctx, SceFiosOp op, SceFiosOpEvent event, int err),
+// and SCE_FIOS_OPEVENT_COMPLETE is 1. Games that pass a callback wait for it
+// instead of polling the op (inFAMOUS Second Son's loader queue never drains
+// otherwise), so call it once the work is done.
+static void fios_complete_op(MemoryManager& mem, const char* tag, GuestAddr attr, u64 op, i64 status) {
+    if (attr < 0x1000 || !mem.is_valid_address(attr, 0x18)) return;
+    GuestAddr cb = 0, cb_ctx = 0;
+    mem.read_value(attr + 0x08, cb);
+    mem.read_value(attr + 0x10, cb_ctx);
+    if (cb == 0 || !mem.is_valid_address(cb, 1)) return;
+    constexpr u64 kOpEventComplete = 1;
+    u64 rv = 0;
+    const bool ok = call_guest_sysv(mem, cb, cb_ctx, op, kOpEventComplete,
+                                    static_cast<u64>(static_cast<i64>(static_cast<i32>(status))), rv);
+    std::fprintf(stderr, "[FIOS2] %s op=0x%llx: callback 0x%llx(ctx=0x%llx, COMPLETE, err=%lld) -> %s %d\n",
+                 tag, (unsigned long long)op, (unsigned long long)cb, (unsigned long long)cb_ctx,
+                 (long long)status, ok ? "returned" : "did not return", static_cast<i32>(rv));
 }
 
 static std::mutex g_guest_stdio_mtx;
@@ -419,16 +597,14 @@ static constexpr GuestSize kMonoSlotSize = 256;
 // so untouched pages stay unbacked. Returns 0 when exhausted.
 static GuestAddr mono_arena_alloc(MemoryManager& mem) {
     if (s_mono_arena.base == 0) {
-        std::lock_guard<std::mutex> heap_lock(s_heap_sizes_mtx);
-        GuestAddr cur = (g_guest_heap_current.load() + 15) & ~15ULL;
-        if (!mem.is_valid_address(cur, kMonoArenaSize)) {
+        const GuestAddr cur = bump_alloc(kMonoArenaSize, 16);
+        if (cur == 0 || !mem.is_valid_address(cur, kMonoArenaSize)) {
             std::fprintf(stderr, "[Mono] arena carve failed: heap exhausted\n");
             return 0;
         }
         s_mono_arena.base = cur;
         s_mono_arena.next = cur;
         s_mono_arena.end = cur + kMonoArenaSize;
-        g_guest_heap_current.store(cur + kMonoArenaSize);
     }
     if (s_mono_arena.next + kMonoSlotSize > s_mono_arena.end) {
         std::fprintf(stderr, "\n[FATAL] Mono arena exhausted! Hit ceiling of 4096 slots (1 MB). "
@@ -1316,7 +1492,16 @@ static u32 count_dcb_eop_interrupts(MemoryManager& mem, GuestAddr dcb, u32 size_
 // sceGnmSubmitAndFlipCommandBuffers.
 static void execute_submitted_dcbs(MemoryManager& mem, u32 count, GuestAddr dcb_addrs_ptr,
                                    GuestAddr dcb_sizes_ptr, std::vector<PrepareFlip>* flips = nullptr) {
-    if (dcb_addrs_ptr == 0 || dcb_sizes_ptr == 0 || count > 64) return;
+    // The cap only rejects a garbage count. It was 64, and inFAMOUS Second Son
+    // submits 74 command buffers for a busy frame (from 512-entry arrays): the
+    // whole submit was dropped, its end-of-pipe label never written, and the
+    // render loop waited on that label forever.
+    constexpr u32 kMaxSubmitDcbs = 4096;
+    if (dcb_addrs_ptr == 0 || dcb_sizes_ptr == 0 || count > kMaxSubmitDcbs) {
+        std::fprintf(stderr, "[Gnm] submit of %u DCBs (addrs=0x%llx sizes=0x%llx) ignored\n", count,
+                     (unsigned long long)dcb_addrs_ptr, (unsigned long long)dcb_sizes_ptr);
+        return;
+    }
     static std::atomic<u32> s_submits_logged{0};
     const bool log = s_submits_logged.fetch_add(1, std::memory_order_relaxed) < 4;
     if (g_pm4_translator) g_pm4_translator->set_memory_manager(&mem);
@@ -1332,6 +1517,8 @@ static void execute_submitted_dcbs(MemoryManager& mem, u32 count, GuestAddr dcb_
         }
         if (dcb_gpu_addr <= 0x1000 || dcb_size_bytes < sizeof(u32) ||
             !mem.is_valid_address(dcb_gpu_addr, dcb_size_bytes)) {
+            std::fprintf(stderr, "[Gnm] DCB #%u of %u skipped (addr=0x%llx size=%u)\n", i, count,
+                         (unsigned long long)dcb_gpu_addr, dcb_size_bytes);
             continue;
         }
         interrupts += count_dcb_eop_interrupts(mem, dcb_gpu_addr, dcb_size_bytes, log, flips);
@@ -1344,7 +1531,17 @@ static void execute_submitted_dcbs(MemoryManager& mem, u32 count, GuestAddr dcb_
                          cc.r, cc.g, cc.b, cc.a);
         }
     }
-    for (u32 i = 0; i < interrupts; ++i) deliver_gnm_eop_interrupt();
+    // The EOP interrupts fire once the GPU has finished this submit, after the
+    // labels its end-of-pipe packets write (also on completion), so a waiter
+    // woken by the interrupt sees its label. Commit the work now so it runs.
+    if (g_pm4_translator) {
+        g_pm4_translator->run_after_gpu([interrupts]() {
+            for (u32 i = 0; i < interrupts; ++i) deliver_gnm_eop_interrupt();
+        });
+        g_pm4_translator->flush_gpu_work();
+    } else {
+        for (u32 i = 0; i < interrupts; ++i) deliver_gnm_eop_interrupt();
+    }
 }
 
 // Run what the prepare-flip markers of a just-performed flip ask for.
@@ -1613,6 +1810,7 @@ static u64 guest_inet_ntop(MemoryManager& mem, u64 af, GuestAddr src, GuestAddr 
 static void register_save_data_and_trophy(NidRegistry& reg);
 static void register_libc_cxx_runtime(NidRegistry& reg);
 static void register_np_offline(NidRegistry& reg);
+static void register_videodec(NidRegistry& reg);
 
 void NidRegistry::register_default_libraries() {
     // A new registry is a new emulation session. request_semaphore_shutdown()
@@ -1703,44 +1901,9 @@ void NidRegistry::register_default_libraries() {
     // is restored afterwards. False when no executor is active or the code
     // stopped before returning.
     static auto call_guest = [](MemoryManager& mem, GuestAddr entry, u64 a0, u64 a1, u64& ret) -> bool {
-        CpuExecutor* ex = current_executor();
-        if (ex == nullptr || entry == 0) return false;
-        static const GuestAddr s_sentinel = [&mem] {
-            const GuestAddr p = bump_alloc(16, 16);
-            const u8 hlt = 0xF4;
-            if (p != 0) mem.write_bytes(p, &hlt, 1);
-            return p;
-        }();
-        if (s_sentinel == 0) return false;
-        const CpuContext saved = ex->context();
-        CpuContext& c = ex->context();
-        const GuestAddr sp = ((saved.rsp - 512) & ~GuestAddr{0xF}) - 8;  // below the red zone
-        mem.write_value(sp, s_sentinel);
-        c.rsp = sp;
-        c.rip = entry;
-        c.rdi = a0;
-        c.rsi = a1;
         // A PRX start stub tail-calls a non-null third argument instead of
-        // the module's own module_start.
-        c.rdx = 0;
-        c.rcx = 0;
-        bool returned = false;
-        for (int i = 0; i < 100000; ++i) {
-            const RunResult rr = ex->run(200000);
-            if (c.rip == s_sentinel || c.rip == s_sentinel + 1) {
-                returned = true;
-                break;
-            }
-            if (rr.status != StepResult::Ok && rr.status != StepResult::Syscall) {
-                std::fprintf(stderr, "[HLE] guest call 0x%llx stopped at RIP=0x%llx (%s)\n",
-                             (unsigned long long)entry, (unsigned long long)c.rip,
-                             step_result_to_string(rr.status).data());
-                break;
-            }
-        }
-        ret = c.rax;
-        ex->context() = saved;
-        return returned;
+        // the module's own module_start, so rdx and rcx stay 0.
+        return call_guest_sysv(mem, entry, a0, a1, 0, 0, ret);
     };
     register_symbol(0xC33BEA4F852A297FULL, "sceKernelLoadStartModule", "libkernel",
         [](CpuContext& ctx, MemoryManager& mem) {
@@ -1862,17 +2025,24 @@ void NidRegistry::register_default_libraries() {
         const GuestSize align  = ctx.rcx > 0 ? ctx.rcx : GUEST_PAGE_SIZE;
         const GuestAddr out_ptr = ctx.r9;
 
-        GuestAddr cur = g_direct_phys_current.load();
-        cur = (cur + align - 1) & ~(align - 1);
-
-        // Keep all direct memory allocations strictly below the 7GB thread-stack boundary (0x1C0000000)
-        constexpr GuestAddr kDirectMemCeiling = 0x1C0000000ULL;
-        GuestSize effective_advance = requested_len;
-        if (cur + effective_advance > kDirectMemCeiling) {
-            // Reserve virtual sub-range without overflowing into the 7GB..8GB stack region
-            effective_advance = (cur < kDirectMemCeiling) ? std::min<GuestSize>(requested_len, 0x40000000ULL) : 0;
+        // Direct memory is mapped 1:1 into [kDirectMemoryBase, kDirectMemoryEnd).
+        // A request that does not fit fails as on the console (EAGAIN). The old
+        // check computed cur + len, which wrapped for a huge (negative) length
+        // and moved the bump pointer below the region.
+        GuestAddr cur = 0;
+        {
+            static std::mutex s_direct_mtx;
+            std::lock_guard<std::mutex> lock(s_direct_mtx);
+            cur = (g_direct_phys_current.load() + align - 1) & ~(align - 1);
+            if (requested_len == 0 || cur > kDirectMemoryEnd || requested_len > kDirectMemoryEnd - cur) {
+                std::fprintf(stderr, "[DirectMem] cannot allocate 0x%llx bytes at 0x%llx (end 0x%llx)\n",
+                             (unsigned long long)requested_len, (unsigned long long)cur,
+                             (unsigned long long)kDirectMemoryEnd);
+                ctx.rax = 0x80020023ULL;  // SCE_KERNEL_ERROR_EAGAIN
+                return;
+            }
+            g_direct_phys_current.store(cur + requested_len);
         }
-        g_direct_phys_current.store(cur + effective_advance);
 
         std::fprintf(stderr, "[DirectMem] Allocated 0x%llx bytes at phys 0x%llx (next=0x%llx)\n",
                      (unsigned long long)requested_len,
@@ -1886,6 +2056,11 @@ void NidRegistry::register_default_libraries() {
             ctx.rax = static_cast<u64>(-14); // -EFAULT
         }
     };
+    // sceKernelGetDirectMemorySize() -> total direct memory for the game. It was
+    // a sync stub returning 0.
+    // NID: 0xA4EF7A4F0CCE9B91ULL
+    register_symbol(0xA4EF7A4F0CCE9B91ULL, "sceKernelGetDirectMemorySize", "libkernel",
+        [](CpuContext& ctx, MemoryManager&) { ctx.rax = kDirectMemorySize; });
     register_symbol(0x51EAECE91C9A12B0ULL, "sceKernelAllocateDirectMemory", "libkernel", alloc_direct_handler);
     register_symbol(0xAD35F0EB9C662C80ULL, "sceKernelAllocateDirectMemory", "libkernel", alloc_direct_handler);
 
@@ -2209,7 +2384,7 @@ void NidRegistry::register_default_libraries() {
         [](CpuContext& ctx, MemoryManager& mem) {
             const GuestAddr mtx_ptr = ctx.rdi;
             auto& tm = get_thread_manager(mem);
-            const u32 mid = tm.mutex_create();
+            const u32 mid = tm.mutex_create("mutex", sce_mutex_attr_recursive(mem, ctx.rsi));
             if (mtx_ptr != 0 && mem.is_valid_address(mtx_ptr, sizeof(u32))) {
                 mem.write_value(mtx_ptr, mid);
                 ctx.rax = SCE_OK;
@@ -2246,25 +2421,20 @@ void NidRegistry::register_default_libraries() {
     // scePthreadMutexLock(ScePthreadMutex* mutex)
     register_symbol(0xE86895318FDC64A0ULL, "scePthreadMutexLock", "libkernel",
         [resolve_mutex_id](CpuContext& ctx, MemoryManager& mem) {
-            ctx.rax = get_thread_manager(mem).mutex_lock(resolve_mutex_id(ctx, mem)) ? SCE_OK
-                                                                                      : static_cast<u64>(-22);
+            ctx.rax = sce_kernel_errno(get_thread_manager(mem).mutex_lock_errno(resolve_mutex_id(ctx, mem)));
         });
 
     // scePthreadMutexTrylock(ScePthreadMutex* mutex)
     // NID: 0xBA9A15AF330715E1ULL ("upoVrzMHFeE")
     register_symbol(0xBA9A15AF330715E1ULL, "scePthreadMutexTrylock", "libkernel",
         [resolve_mutex_id](CpuContext& ctx, MemoryManager& mem) {
-            ctx.rax = get_thread_manager(mem).mutex_trylock(resolve_mutex_id(ctx, mem))
-                          ? SCE_OK
-                          : static_cast<u64>(-16); // EBUSY
+            ctx.rax = sce_kernel_errno(get_thread_manager(mem).mutex_trylock_errno(resolve_mutex_id(ctx, mem)));
         });
 
     // scePthreadMutexUnlock(ScePthreadMutex* mutex)
     register_symbol(0xEFB2023594895C85ULL, "scePthreadMutexUnlock", "libkernel",
         [resolve_mutex_id](CpuContext& ctx, MemoryManager& mem) {
-            ctx.rax = get_thread_manager(mem).mutex_unlock(resolve_mutex_id(ctx, mem))
-                          ? SCE_OK
-                          : static_cast<u64>(-22);
+            ctx.rax = sce_kernel_errno(get_thread_manager(mem).mutex_unlock_errno(resolve_mutex_id(ctx, mem)));
         });
 
     // scePthreadMutexLock (alternate NID: 0xF542B5BCB6507EDEULL / "9UK1vLZQft4")
@@ -3665,6 +3835,14 @@ void NidRegistry::register_default_libraries() {
     };
     register_symbol(0xE19F218ECFDE29A6ULL, "sinf", "libc", sinf_handler);
 
+    // int __isfinitef(float x). NID: 0x43CA6F2629945A2BULL ("Q8pvJimUWis").
+    // Unregistered it returned 0, so every float read as NaN/inf to its
+    // caller (inFAMOUS Second Son calls it on every frame).
+    register_symbol(0x43CA6F2629945A2BULL, "__isfinitef", "libc",
+        [](CpuContext& ctx, MemoryManager&) {
+            ctx.rax = std::isfinite(ctx.ymm[0].f[0]) ? 1 : 0;
+        });
+
     // _FSin(float x, unsigned int idx)
     // Dinkumware C runtime: idx=0 -> sin(x), idx=1 -> cos(x), idx=2 -> -sin(x), idx=3 -> -cos(x)
     auto fsin_handler = [](CpuContext& ctx, MemoryManager&) {
@@ -4972,7 +5150,7 @@ void NidRegistry::register_default_libraries() {
         [](CpuContext& ctx, MemoryManager& mem) {
             const GuestAddr mtx_ptr = ctx.rdi;
             auto& tm = get_thread_manager(mem);
-            const u32 mid = tm.mutex_create();
+            const u32 mid = tm.mutex_create("mutex", sce_mutex_attr_recursive(mem, ctx.rsi));
             if (mtx_ptr != 0 && mem.is_valid_address(mtx_ptr, sizeof(u32))) {
                 mem.write_value(mtx_ptr, mid);
             }
@@ -4981,13 +5159,24 @@ void NidRegistry::register_default_libraries() {
 
     // scePthreadMutexattrInit NID: 0x17C6D41F0006DBCEULL ("F8bUHwAG284")
     register_symbol(0x17C6D41F0006DBCEULL, "scePthreadMutexattrInit", "libkernel",
-        [](CpuContext& ctx, MemoryManager&) {
+        [](CpuContext& ctx, MemoryManager& mem) {
+            if (ctx.rdi != 0 && mem.is_valid_address(ctx.rdi, sizeof(u64))) {
+                mem.write_value(ctx.rdi, kMutexAttrTag);
+            }
             ctx.rax = SCE_OK;
         });
 
     // scePthreadMutexattrSettype NID: 0x88CA7C42913E5CEEULL ("iMp8QpE+XO4")
     register_symbol(0x88CA7C42913E5CEEULL, "scePthreadMutexattrSettype", "libkernel",
-        [](CpuContext& ctx, MemoryManager&) {
+        [](CpuContext& ctx, MemoryManager& mem) {
+            const u32 type = static_cast<u32>(ctx.rsi);
+            if (type < 1 || type > 4) {
+                ctx.rax = sce_kernel_errno(ThreadManager::kMutexEinval);
+                return;
+            }
+            if (ctx.rdi != 0 && mem.is_valid_address(ctx.rdi, sizeof(u64))) {
+                mem.write_value(ctx.rdi, kMutexAttrTag | type);
+            }
             ctx.rax = SCE_OK;
         });
 
@@ -5374,6 +5563,32 @@ void NidRegistry::register_default_libraries() {
             ctx.rax = 0;
         });
 
+    // sceLibcMspaceReallocalign(mspace msp, void* ptr, size_t alignment, size_t size)
+    // NID: 0xA7A96B456F3F30B6ULL ("p6lrRW8-MLY"). Argument order checked against
+    // inFAMOUS Second Son's wrapper at 0x2ff6b0. Unregistered, it returned NULL:
+    // the game grew a hash table to address 0, and the memset and bucket stores
+    // overwrote its own code at 0x52c0..0x5340, so the next call into that code
+    // died on a garbage instruction. The new block comes from the mspace arena
+    // like sceLibcMspaceMemalign. Arena blocks carry no size, so when the old
+    // size is unknown `size` bytes are copied (bytes past the old end are
+    // indeterminate after a realloc anyway).
+    register_symbol(0xA7A96B456F3F30B6ULL, "sceLibcMspaceReallocalign", "libSceLibcInternal",
+        [](CpuContext& ctx, MemoryManager& mem) {
+            const GuestAddr old_ptr = ctx.rsi;
+            const GuestSize alignment = ctx.rdx > 0 ? ctx.rdx : 16;
+            const GuestSize size = ctx.rcx;
+            const GuestAddr p = mspace_alloc(size, alignment);
+            if (old_ptr != 0 && p != 0) {
+                GuestSize n = bump_size_of(old_ptr);
+                if (n == 0 || n > size) n = size;
+                if (n != 0 && mem.is_valid_address(old_ptr, n) && mem.is_valid_address(p, n)) {
+                    std::memmove(mem.to_host_ptr<u8>(p), mem.to_host_ptr<u8>(old_ptr), n);
+                }
+                heap_free(old_ptr);
+            }
+            ctx.rax = p;
+        });
+
     // memcpy(void* dest, const void* src, size_t n)
     // NID: 0x437541C425E1507BULL ("Q3VBxCXhUHs")
     register_symbol(0x437541C425E1507BULL, "memcpy", "libc",
@@ -5484,30 +5699,84 @@ void NidRegistry::register_default_libraries() {
             ctx.rax = static_cast<u64>(static_cast<i64>(diff));
         });
 
-    // __cxa_guard_acquire(int64_t* guard)
+    // Thread-safe function-local statics (Itanium C++ ABI guards).
+    //
+    // Byte 0 of the guard is the "initialized" flag that compiled code tests
+    // inline before calling __cxa_guard_acquire, so it may only be set once the
+    // object is constructed (by release). Setting it in acquire let a second
+    // thread skip the construction and use a half-built object while the first
+    // was still running the constructor. A thread that finds the guard being
+    // initialized by another thread waits for release or abort.
+    struct GuardTable {
+        std::mutex m;
+        std::condition_variable cv;
+        std::unordered_map<GuestAddr, std::thread::id> in_progress;
+    };
+    static GuardTable s_guards;
+
+    // __cxa_guard_acquire(int64_t* guard) -> 1 if the caller must construct
     // NID: 0xDC63E98D0740313CULL ("3GPpjQdAMTw")
     register_symbol(0xDC63E98D0740313CULL, "__cxa_guard_acquire", "libc",
         [](CpuContext& ctx, MemoryManager& mem) {
             const GuestAddr guard_ptr = ctx.rdi;
-            u8 val = 0;
-            if (guard_ptr != 0 && mem.read_value(guard_ptr, val)) {
-                if (val == 0) {
-                    mem.write_value(guard_ptr, static_cast<u8>(1));
-                    ctx.rax = 1; // Needs initialization
+            u8 done = 0;
+            if (guard_ptr == 0 || !mem.read_value(guard_ptr, done)) {
+                ctx.rax = 0;
+                return;
+            }
+            const auto me = std::this_thread::get_id();
+            std::unique_lock<std::mutex> lock(s_guards.m);
+            for (;;) {
+                mem.read_value(guard_ptr, done);
+                if (done != 0) {
+                    ctx.rax = 0;  // constructed (possibly while we waited)
                     return;
                 }
+                auto it = s_guards.in_progress.find(guard_ptr);
+                if (it == s_guards.in_progress.end()) {
+                    s_guards.in_progress.emplace(guard_ptr, me);
+                    ctx.rax = 1;
+                    return;
+                }
+                if (it->second == me) {
+                    // Recursive initialization of the same static: undefined
+                    // behaviour in C++. Don't deadlock; let the caller see it
+                    // as constructed.
+                    std::fprintf(stderr, "[cxa_guard] recursive acquire of guard 0x%llx\n",
+                                 static_cast<unsigned long long>(guard_ptr));
+                    ctx.rax = 0;
+                    return;
+                }
+                s_guards.cv.wait_for(lock, std::chrono::milliseconds(10));
             }
-            ctx.rax = 0; // Already initialized
         });
 
-    // __cxa_guard_release(int64_t* guard)
+    // __cxa_guard_release(int64_t* guard): construction finished.
     // NID: 0xF6B01E00D4F6B721ULL ("9rAeANT2tyE")
     register_symbol(0xF6B01E00D4F6B721ULL, "__cxa_guard_release", "libc",
         [](CpuContext& ctx, MemoryManager& mem) {
             const GuestAddr guard_ptr = ctx.rdi;
-            if (guard_ptr != 0 && mem.is_valid_address(guard_ptr, 1)) {
-                mem.write_value(guard_ptr, static_cast<u8>(1));
+            {
+                std::lock_guard<std::mutex> lock(s_guards.m);
+                if (guard_ptr != 0 && mem.is_valid_address(guard_ptr, 1)) {
+                    mem.write_value(guard_ptr, static_cast<u8>(1));
+                }
+                s_guards.in_progress.erase(guard_ptr);
             }
+            s_guards.cv.notify_all();
+            ctx.rax = 0;
+        });
+
+    // __cxa_guard_abort(int64_t* guard): the constructor threw; another thread
+    // may try again.
+    // NID: 0xD9E99A6A5B96CD4CULL ("2emaaluWzUw")
+    register_symbol(0xD9E99A6A5B96CD4CULL, "__cxa_guard_abort", "libc",
+        [](CpuContext& ctx, MemoryManager&) {
+            {
+                std::lock_guard<std::mutex> lock(s_guards.m);
+                s_guards.in_progress.erase(ctx.rdi);
+            }
+            s_guards.cv.notify_all();
             ctx.rax = 0;
         });
 
@@ -5679,6 +5948,9 @@ void NidRegistry::register_default_libraries() {
     register_libc_cxx_runtime(*this);
     register_np_offline(*this);
 
+    // libSceVideodec: H.264 through VideoToolbox (see register_videodec).
+    register_videodec(*this);
+
     // =========================================================================
     // libSceVideoOut / libSceSocialScreen entries that were falling through to
     // the generic unimplemented stub. Each of these is registered under the name
@@ -5771,80 +6043,105 @@ void NidRegistry::register_default_libraries() {
             ctx.rax = static_cast<u64>(us);
         });
 
-    // sceFiosFileExistsSync / sceFiosFileExists(int profile, const char* path, ...)
-    // Canonical Sync NID: 0x3703873113363E9CULL ("NwOHMRM2Ppw"), Non-sync alias NID: 0x398F2FF160F39F7BULL ("OY8v8WDzn3s")
-    auto fios_file_exists_handler = [](CpuContext& ctx, MemoryManager& mem) {
-        const GuestAddr path_addr = ctx.rsi;
+    // bool sceFiosFileExistsSync(const SceFiosOpAttr*, const char* path)
+    // SceFiosOp sceFiosFileExists(const SceFiosOpAttr*, const char* path, bool* pOutExists)
+    // Sync NID: 0x3703873113363E9CULL ("NwOHMRM2Ppw"), async NID: 0x398F2FF160F39F7BULL ("OY8v8WDzn3s").
+    // The async forms here and below (Stat, DirectoryExists, FileDelete,
+    // DHOpen) complete inside the call and then run the attr's callback, like
+    // sceFiosFHOpen: inFAMOUS's I/O jobs wait for that callback.
+    static auto fios_file_exists = [](MemoryManager& mem, GuestAddr path_addr) -> bool {
         const char* path = (path_addr > 0x1000 && mem.is_valid_address(path_addr, 1))
                                ? mem.to_host_ptr<char>(path_addr) : nullptr;
-        if (!path) {
-            ctx.rax = 0;
-            return;
-        }
+        if (!path) return false;
+        const PsarcArchive::Entry* entry = nullptr;
+        bool exists = fios_archive_file(path, entry) != nullptr;
         auto& vfs = get_vfs();
-        auto resolved = vfs.resolve_path(path);
-        bool exists = false;
+        auto resolved = exists ? std::nullopt : vfs.resolve_path(path);
         if (resolved) {
             std::error_code ec;
             exists = std::filesystem::is_regular_file(*resolved, ec);
         }
         std::fprintf(stderr, "[FIOS2] sceFiosFileExists('%s') -> %d\n", path, exists ? 1 : 0);
-        ctx.rax = exists ? 1 : 0;
+        return exists;
     };
-    register_symbol(0x398F2FF160F39F7BULL, "sceFiosFileExists", "libSceFios2", fios_file_exists_handler);
-    register_symbol(0x3703873113363E9CULL, "sceFiosFileExistsSync", "libSceFios2", fios_file_exists_handler);
+    // Async op whose only result is an error code (and side effects already done).
+    static auto fios_finish_async = [](CpuContext& ctx, MemoryManager& mem, const char* tag, i64 status) {
+        const u64 op = s_next_fios_op++;
+        s_fios_ops[op] = FiosOp{ .error = static_cast<i32>(status) };
+        fios_complete_op(mem, tag, ctx.rdi, op, status);
+        ctx.rax = op;
+    };
+    register_symbol(0x398F2FF160F39F7BULL, "sceFiosFileExists", "libSceFios2",
+        [](CpuContext& ctx, MemoryManager& mem) {
+            const bool exists = fios_file_exists(mem, ctx.rsi);
+            if (ctx.rdx != 0) mem.write_value(ctx.rdx, static_cast<u8>(exists));
+            fios_finish_async(ctx, mem, "sceFiosFileExists", SCE_OK);
+        });
+    register_symbol(0x3703873113363E9CULL, "sceFiosFileExistsSync", "libSceFios2",
+        [](CpuContext& ctx, MemoryManager& mem) { ctx.rax = fios_file_exists(mem, ctx.rsi) ? 1 : 0; });
 
     // sceFiosFHRead / sceFiosFHReadSync(int profile, int fh, void* buf, size_t size)
     // NID: 0x2A5FD36EB0D4F583ULL ("Kl-TbrDU9YM")
     // Registered below, after sceFiosFHOpenSync, using the handle-based
     // s_fios_files read implementation (see the sceFiosFHOpenSync handler above it).
-    // sceFiosDirectoryExistsSync / sceFiosDirectoryExists(int profile, const char* path, ...)
-    // Canonical Sync NID: 0x38EBAF1CA4EEE0E7ULL ("OOuvHKTu4Oc"), Non-sync alias NID: 0xBED1DDD347F43B9DULL ("vtHd00f0O50")
-    auto fios_dir_exists_handler = [](CpuContext& ctx, MemoryManager& mem) {
-        const GuestAddr path_addr = ctx.rsi;
+    // bool sceFiosDirectoryExistsSync(const SceFiosOpAttr*, const char* path)
+    // SceFiosOp sceFiosDirectoryExists(const SceFiosOpAttr*, const char* path, bool* pOutExists)
+    // Sync NID: 0x38EBAF1CA4EEE0E7ULL ("OOuvHKTu4Oc"), async NID: 0xBED1DDD347F43B9DULL ("vtHd00f0O50")
+    static auto fios_dir_exists = [](MemoryManager& mem, GuestAddr path_addr) -> bool {
         const char* path = (path_addr > 0x1000 && mem.is_valid_address(path_addr, 1))
                                ? mem.to_host_ptr<char>(path_addr) : nullptr;
-        if (!path) {
-            ctx.rax = 0;
-            return;
-        }
+        if (!path) return false;
+        bool exists = fios_archive_dir(path);
         auto& vfs = get_vfs();
-        auto resolved = vfs.resolve_path(path);
-        bool exists = false;
+        auto resolved = exists ? std::nullopt : vfs.resolve_path(path);
         if (resolved) {
             std::error_code ec;
             exists = std::filesystem::is_directory(*resolved, ec);
         }
         std::fprintf(stderr, "[FIOS2] sceFiosDirectoryExists('%s') -> %d\n", path, exists ? 1 : 0);
-        ctx.rax = exists ? 1 : 0;
+        return exists;
     };
-    register_symbol(0xBED1DDD347F43B9DULL, "sceFiosDirectoryExists", "libSceFios2", fios_dir_exists_handler);
-    register_symbol(0x38EBAF1CA4EEE0E7ULL, "sceFiosDirectoryExistsSync", "libSceFios2", fios_dir_exists_handler);
+    register_symbol(0xBED1DDD347F43B9DULL, "sceFiosDirectoryExists", "libSceFios2",
+        [](CpuContext& ctx, MemoryManager& mem) {
+            const bool exists = fios_dir_exists(mem, ctx.rsi);
+            if (ctx.rdx != 0) mem.write_value(ctx.rdx, static_cast<u8>(exists));
+            fios_finish_async(ctx, mem, "sceFiosDirectoryExists", SCE_OK);
+        });
+    register_symbol(0x38EBAF1CA4EEE0E7ULL, "sceFiosDirectoryExistsSync", "libSceFios2",
+        [](CpuContext& ctx, MemoryManager& mem) { ctx.rax = fios_dir_exists(mem, ctx.rsi) ? 1 : 0; });
 
-    // sceFiosStatSync / sceFiosStat(int profile, const char* path, SceFiosStat* stat)
-    // Canonical Sync NID: 0x8DACAF634EC2E5D9ULL ("jayvY07C5dk"), Non-sync alias NID: 0x40AB08F4DECAD731ULL ("QKsI9N7K1zE")
-    auto fios_stat_handler = [](CpuContext& ctx, MemoryManager& mem) {
-        const GuestAddr path_addr = ctx.rsi;
-        const GuestAddr stat_ptr  = ctx.rdx;
+    // int sceFiosStatSync(const SceFiosOpAttr*, const char* path, SceFiosStat* stat)
+    // SceFiosOp sceFiosStat(const SceFiosOpAttr*, const char* path, SceFiosStat* stat)
+    // Sync NID: 0x8DACAF634EC2E5D9ULL ("jayvY07C5dk"), async NID: 0x40AB08F4DECAD731ULL ("QKsI9N7K1zE")
+    static auto fios_stat = [](MemoryManager& mem, GuestAddr path_addr, GuestAddr stat_ptr) -> i64 {
         const char* path = (path_addr > 0x1000 && mem.is_valid_address(path_addr, 1))
                                ? mem.to_host_ptr<char>(path_addr) : nullptr;
         if (!path || stat_ptr == 0 || !mem.is_valid_address(stat_ptr, 0x40)) {
-            ctx.rax = static_cast<u64>(-1);
-            return;
+            return -1;
+        }
+        const PsarcArchive::Entry* entry = nullptr;
+        const bool arc_file = fios_archive_file(path, entry) != nullptr;
+        if (arc_file || fios_archive_dir(path)) {
+            mem.zero_memory(stat_ptr, 0x40);
+            const u64 file_sz = arc_file ? entry->size : 0;
+            const u32 stat_flags = arc_file ? 0x0 : 0x1;
+            mem.write_value(stat_ptr + 0x00, file_sz);
+            mem.write_value(stat_ptr + 0x20, stat_flags);
+            std::fprintf(stderr, "[FIOS2] sceFiosStat('%s', archive) -> size=%llu, flags=0x%x\n",
+                         path, (unsigned long long)file_sz, stat_flags);
+            return SCE_OK;
         }
         auto& vfs = get_vfs();
         auto resolved = vfs.resolve_path(path);
         if (!resolved) {
             std::fprintf(stderr, "[FIOS2] sceFiosStat('%s') -> not found\n", path);
-            ctx.rax = static_cast<u64>(-1);
-            return;
+            return -1;
         }
         std::error_code ec;
         const auto st = std::filesystem::status(*resolved, ec);
         if (!std::filesystem::exists(st)) {
             std::fprintf(stderr, "[FIOS2] sceFiosStat('%s' -> '%s') -> not found\n", path, resolved->c_str());
-            ctx.rax = static_cast<u64>(-1);
-            return;
+            return -1;
         }
 
         mem.zero_memory(stat_ptr, 0x40);
@@ -5857,10 +6154,16 @@ void NidRegistry::register_default_libraries() {
 
         std::fprintf(stderr, "[FIOS2] sceFiosStat('%s') -> size=%llu, flags=0x%x\n",
                      path, (unsigned long long)file_sz, stat_flags);
-        ctx.rax = SCE_OK;
+        return SCE_OK;
     };
-    register_symbol(0x40AB08F4DECAD731ULL, "sceFiosStat", "libSceFios2", fios_stat_handler);
-    register_symbol(0x8DACAF634EC2E5D9ULL, "sceFiosStatSync", "libSceFios2", fios_stat_handler);
+    register_symbol(0x40AB08F4DECAD731ULL, "sceFiosStat", "libSceFios2",
+        [](CpuContext& ctx, MemoryManager& mem) {
+            fios_finish_async(ctx, mem, "sceFiosStat", fios_stat(mem, ctx.rsi, ctx.rdx));
+        });
+    register_symbol(0x8DACAF634EC2E5D9ULL, "sceFiosStatSync", "libSceFios2",
+        [](CpuContext& ctx, MemoryManager& mem) {
+            ctx.rax = static_cast<u64>(fios_stat(mem, ctx.rsi, ctx.rdx));
+        });
 
     // sceFiosFileGetSizeSync / sceFiosGetSize(int profile, const char* path, ...)
     // NID: 0xCC5F3F091BD15E73ULL ("zF8-CRvRXnM")
@@ -5871,6 +6174,13 @@ void NidRegistry::register_default_libraries() {
                                    ? mem.to_host_ptr<char>(path_addr) : nullptr;
             if (!path) {
                 ctx.rax = static_cast<u64>(-1);
+                return;
+            }
+            const PsarcArchive::Entry* entry = nullptr;
+            if (fios_archive_file(path, entry)) {
+                std::fprintf(stderr, "[FIOS2] sceFiosFileGetSizeSync('%s', archive) -> size=%llu\n",
+                             path, (unsigned long long)entry->size);
+                ctx.rax = entry->size;
                 return;
             }
             auto& vfs = get_vfs();
@@ -5903,17 +6213,29 @@ void NidRegistry::register_default_libraries() {
             ctx.rax = static_cast<u64>(fios_open_file_handle("sceFiosFHOpenSync", mem, ctx.rsi, ctx.rdx));
         });
 
-    // sceFiosFHOpen(int profile, SceFiosFH* pFH, const char* path, const SceFiosOpenParams* pParams) -> SceFiosOp
-    // NID: 0x7ABE93910154BE9DULL. Same arguments as the Sync variant, but it
-    // returns an op id instead of SCE_OK. Without a registration the call fell
-    // through to the unimplemented-stub path and returned 0, which the
-    // caller's async layer treats as "no operation" and polls forever.
+    // sceFiosFHOpen(const SceFiosOpAttr* pAttr, SceFiosFH* pFH, const char* path,
+    //               const SceFiosOpenParams* pParams) -> SceFiosOp
+    // NID: 0x7ABE93910154BE9DULL. Returns an op id instead of SCE_OK. The open
+    // completes inside the call; then the attr's completion callback, if any,
+    // is invoked (see fios_complete_op).
     register_symbol(0x7ABE93910154BE9DULL, "sceFiosFHOpen", "libSceFios2",
         [](CpuContext& ctx, MemoryManager& mem) {
+            const GuestAddr attr = ctx.rdi;
             const i64 status = fios_open_file_handle("sceFiosFHOpen", mem, ctx.rsi, ctx.rdx);
             const u64 op = s_next_fios_op++;
             s_fios_ops[op] = FiosOp{ .error = static_cast<i32>(status) };
+            fios_complete_op(mem, "sceFiosFHOpen", attr, op, status);
             ctx.rax = op;
+        });
+
+    // SceFiosSize sceFiosFHGetSize(SceFiosFH fh). NID: 0x15D8E8A8540E96DDULL.
+    register_symbol(0x15D8E8A8540E96DDULL, "sceFiosFHGetSize", "libSceFios2",
+        [](CpuContext& ctx, MemoryManager&) {
+            const i32 fd = static_cast<i32>(ctx.rdi);
+            const auto it = s_fios_files.find(fd);
+            const i64 sz = (it == s_fios_files.end()) ? -1 : static_cast<i64>(it->second.size);
+            std::fprintf(stderr, "[FIOS2] sceFiosFHGetSize(fd=%d) -> %lld\n", fd, (long long)sz);
+            ctx.rax = static_cast<u64>(sz);
         });
 
     // int sceFiosOpIsDone(SceFiosOp op). NID: 0x6DF828D8EB66AB3DULL.
@@ -5970,7 +6292,7 @@ void NidRegistry::register_default_libraries() {
             const GuestSize size = ctx.rdx;
             const GuestAddr buf_addr = ctx.rcx;
             auto it = s_fios_files.find(fd);
-            if (it == s_fios_files.end() || !it->second.stream || !it->second.stream->is_open()) {
+            if (it == s_fios_files.end() || !it->second.stream) {
                 std::fprintf(stderr, "[FIOS2] sceFiosFHRead: invalid handle %d\n", fd);
                 ctx.rax = static_cast<u64>(-1);
                 return;
@@ -6002,7 +6324,7 @@ void NidRegistry::register_default_libraries() {
             const GuestSize size = ctx.rcx;
             const u64 offset = ctx.r8;
             auto it = s_fios_files.find(fd);
-            if (it == s_fios_files.end() || !it->second.stream || !it->second.stream->is_open()) {
+            if (it == s_fios_files.end() || !it->second.stream) {
                 std::fprintf(stderr, "[FIOS2] sceFiosFHPread: invalid handle %d\n", fd);
                 ctx.rax = static_cast<u64>(-1);
                 return;
@@ -6031,7 +6353,7 @@ void NidRegistry::register_default_libraries() {
             const GuestSize size = ctx.rcx;
             const u64 offset = ctx.r8;
             auto it = s_fios_files.find(fd);
-            if (it == s_fios_files.end() || !it->second.stream || !it->second.stream->is_open()) {
+            if (it == s_fios_files.end() || !it->second.stream) {
                 std::fprintf(stderr, "[FIOS2] sceFiosFHPreadSync: invalid handle %d\n", fd);
                 ctx.rax = static_cast<u64>(-1);
                 return;
@@ -6051,6 +6373,44 @@ void NidRegistry::register_default_libraries() {
             ctx.rax = static_cast<u64>(bytes_read);
         });
 
+    // sceFiosFHPread(const SceFiosOpAttr* pAttr, SceFiosFH fh, void* pBuf,
+    //                SceFiosSize length, SceFiosOffset offset) -> SceFiosOp
+    // NID: 0xAD1F30ABB605459BULL. The read happens inside the call; the op
+    // records the byte count, then the attr's completion callback runs.
+    register_symbol(0xAD1F30ABB605459BULL, "sceFiosFHPread", "libSceFios2",
+        [](CpuContext& ctx, MemoryManager& mem) {
+            const GuestAddr attr = ctx.rdi;
+            const i32 fd = static_cast<i32>(ctx.rsi);
+            const GuestAddr buf_addr = ctx.rdx;
+            const GuestSize size = ctx.rcx;
+            const u64 offset = ctx.r8;
+            i32 error = SCE_OK;
+            i64 bytes_read = 0;
+            auto it = s_fios_files.find(fd);
+            if (it == s_fios_files.end() || !it->second.stream) {
+                std::fprintf(stderr, "[FIOS2] sceFiosFHPread: invalid handle %d\n", fd);
+                error = -1;
+            } else if (size != 0 && (buf_addr == 0 || !mem.is_valid_address(buf_addr, size))) {
+                std::fprintf(stderr, "[FIOS2] sceFiosFHPread: invalid buffer 0x%llx (size=%llu)\n",
+                             (unsigned long long)buf_addr, (unsigned long long)size);
+                error = -1;
+            } else if (size != 0) {
+                auto& stream = *it->second.stream;
+                stream.clear();  // a previous read may have hit EOF
+                stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+                stream.read(reinterpret_cast<char*>(mem.to_host_ptr<u8>(buf_addr)),
+                            static_cast<std::streamsize>(size));
+                bytes_read = static_cast<i64>(stream.gcount());
+            }
+            const u64 op = s_next_fios_op++;
+            s_fios_ops[op] = FiosOp{ .error = error, .actual = bytes_read };
+            std::fprintf(stderr, "[FIOS2] sceFiosFHPread(fd=%d, offset=%llu, size=%llu) -> op 0x%llx, read %lld bytes\n",
+                         fd, (unsigned long long)offset, (unsigned long long)size,
+                         (unsigned long long)op, (long long)bytes_read);
+            fios_complete_op(mem, "sceFiosFHPread", attr, op, error);
+            ctx.rax = op;
+        });
+
     // sceFiosFHReadSync(int profile, int fh, void* buf, size_t size)
     // NID: 0x067D991786637AE4ULL — the real blocking read; consumes the live offset.
     // Arg positions mirror FHPreadSync (fd=rsi, buf=rdx, size=rcx).
@@ -6060,7 +6420,7 @@ void NidRegistry::register_default_libraries() {
             const GuestAddr buf_addr = ctx.rdx;
             const GuestSize size = ctx.rcx;
             auto it = s_fios_files.find(fd);
-            if (it == s_fios_files.end() || !it->second.stream || !it->second.stream->is_open()) {
+            if (it == s_fios_files.end() || !it->second.stream) {
                 std::fprintf(stderr, "[FIOS2] sceFiosFHReadSync: invalid handle %d\n", fd);
                 ctx.rax = static_cast<u64>(-1);
                 return;
@@ -6124,11 +6484,24 @@ void NidRegistry::register_default_libraries() {
     auto fios_fh_close_handler = [](CpuContext& ctx, MemoryManager& /*mem*/) {
         const i32 fd = static_cast<i32>(ctx.rsi);
         s_fios_files.erase(fd);
-        std::fprintf(stderr, "[FIOS2] sceFiosFHClose(fd=%d) -> closed\n", fd);
+        std::fprintf(stderr, "[FIOS2] sceFiosFHCloseSync(fd=%d) -> closed\n", fd);
         ctx.rax = SCE_OK;
     };
-    register_symbol(0xE6C60D04D2BE5B78ULL, "sceFiosFHClose", "libSceFios2", fios_fh_close_handler);
     register_symbol(0x00EBA3486A94FA6BULL, "sceFiosFHCloseSync", "libSceFios2", fios_fh_close_handler);
+    // sceFiosFHClose(const SceFiosOpAttr* pAttr, SceFiosFH fh) -> SceFiosOp.
+    // Async: returns an op id and runs the attr's completion callback.
+    register_symbol(0xE6C60D04D2BE5B78ULL, "sceFiosFHClose", "libSceFios2",
+        [](CpuContext& ctx, MemoryManager& mem) {
+            const GuestAddr attr = ctx.rdi;
+            const i32 fd = static_cast<i32>(ctx.rsi);
+            const i32 error = s_fios_files.erase(fd) != 0 ? SCE_OK : -1;
+            const u64 op = s_next_fios_op++;
+            s_fios_ops[op] = FiosOp{ .error = error };
+            std::fprintf(stderr, "[FIOS2] sceFiosFHClose(fd=%d) -> op 0x%llx (%s)\n",
+                         fd, (unsigned long long)op, error == SCE_OK ? "closed" : "unknown handle");
+            fios_complete_op(mem, "sceFiosFHClose", attr, op, error);
+            ctx.rax = op;
+        });
 
     // sceFiosDirectoryCreateSync(int profile, const char* path)
     // NID: 0x9D6BB36B465D7EA0ULL ("nWuza0ZdfqA")
@@ -6159,7 +6532,8 @@ void NidRegistry::register_default_libraries() {
     auto fios_file_delete_handler = [](CpuContext& ctx, MemoryManager& /*mem*/) {
         ctx.rax = SCE_OK;
     };
-    register_symbol(0x550F1EE6DF2FB588ULL, "sceFiosFileDelete", "libSceFios2", fios_file_delete_handler);
+    register_symbol(0x550F1EE6DF2FB588ULL, "sceFiosFileDelete", "libSceFios2",
+        [](CpuContext& ctx, MemoryManager& mem) { fios_finish_async(ctx, mem, "sceFiosFileDelete", SCE_OK); });
     register_symbol(0x6C3BA91206D0E859ULL, "sceFiosFileDeleteSync", "libSceFios2", fios_file_delete_handler);
     register_symbol(0x2AC553734E2437D9ULL, "sceFiosDeleteSync", "libSceFios2", fios_file_delete_handler);
 
@@ -6186,11 +6560,111 @@ void NidRegistry::register_default_libraries() {
             ctx.rax = ec ? static_cast<u64>(-1) : sz;
         });
 
-    // sceFiosArchiveMountSync(int profile, const char* path, ...)
+    // SceFiosOp sceFiosArchiveGetMountBufferSize(const SceFiosOpAttr* pAttr,
+    //     const char* pArchivePath, const SceFiosOpenParams* pOpenParams)
+    // NID: 0x1119A238AF554F48. The size is the op's actual count. Archives are
+    // read straight from the host file, so the game's buffer only needs to
+    // exist; 64 KiB is plenty for any real FIOS TOC cache.
+    register_symbol(0x1119A238AF554F48ULL, "sceFiosArchiveGetMountBufferSize", "libSceFios2",
+        [](CpuContext& ctx, MemoryManager& mem) {
+            const GuestAddr attr = ctx.rdi;
+            const char* path = (ctx.rsi > 0x1000 && mem.is_valid_address(ctx.rsi, 1))
+                                   ? mem.to_host_ptr<char>(ctx.rsi) : nullptr;
+            auto resolved = path ? get_vfs().resolve_path(path) : std::nullopt;
+            std::error_code ec;
+            const bool found = resolved && std::filesystem::is_regular_file(*resolved, ec);
+            constexpr i64 kMountBufferSize = 0x10000;
+            const i32 err = found ? SCE_OK : kFiosArchiveError;
+            const u64 op = s_next_fios_op++;
+            s_fios_ops[op] = FiosOp{ .error = err, .actual = found ? kMountBufferSize : 0 };
+            std::fprintf(stderr, "[FIOS2] sceFiosArchiveGetMountBufferSize('%s') -> op=0x%llx size=0x%llx err=0x%x\n",
+                         path ? path : "(null)", (unsigned long long)op,
+                         (unsigned long long)s_fios_ops[op].actual, static_cast<u32>(err));
+            fios_complete_op(mem, "sceFiosArchiveGetMountBufferSize", attr, op, err);
+            ctx.rax = op;
+        });
+
+    // Shared body of sceFiosArchiveMount{,Sync}(attr, SceFiosFH* pFH,
+    // const char* pArchivePath, const char* pMountPoint, SceFiosBuffer buf,
+    // const SceFiosOpenParams*): parse the PSARC, add it to the mount table
+    // and write its handle to *pFH. Returns SCE_OK or a FIOS error.
+    static auto fios_archive_mount = [](MemoryManager& mem, const char* tag, GuestAddr pfh,
+                                        GuestAddr path_addr, GuestAddr point_addr) -> i32 {
+        auto guest_str = [&mem](GuestAddr a) -> const char* {
+            return (a > 0x1000 && mem.is_valid_address(a, 1)) ? mem.to_host_ptr<char>(a) : nullptr;
+        };
+        const char* path = guest_str(path_addr);
+        const char* point = guest_str(point_addr);
+        if (!path || !point) return kFiosArchiveError;
+        auto resolved = get_vfs().resolve_path(path);
+        if (!resolved) {
+            std::fprintf(stderr, "[FIOS2] %s('%s') -> not found\n", tag, path);
+            return kFiosArchiveError;
+        }
+        auto ar = PsarcArchive::open(*resolved);
+        if (!ar) {
+            std::fprintf(stderr, "[FIOS2] %s('%s' -> '%s') -> not a PSARC\n", tag, path, resolved->c_str());
+            return kFiosArchiveError;
+        }
+        std::string mp(point);
+        while (!mp.empty() && mp.back() == '/') mp.pop_back();
+        i32 fh = 0;
+        {
+            std::lock_guard<std::mutex> lock(s_fios_mount_mtx);
+            fh = s_next_fios_archive_fh++;
+            s_fios_mounts.push_back(FiosMount{ .point = mp, .archive = ar, .fh = fh });
+        }
+        if (pfh != 0 && mem.is_valid_address(pfh, sizeof(i32))) mem.write_value(pfh, fh);
+        std::fprintf(stderr, "[FIOS2] %s('%s' at '%s') -> fh=%d, %zu files\n",
+                     tag, path, mp.empty() ? "/" : mp.c_str(), fh, ar->file_count());
+        return SCE_OK;
+    };
+
+    // int sceFiosArchiveMountSync(attr, pFH, path, mountPoint, SceFiosBuffer, params)
     // NID: 0xC6EB4B6D076AC9BEULL ("xutLbQdqyb4")
     register_symbol(0xC6EB4B6D076AC9BEULL, "sceFiosArchiveMountSync", "libSceFios2",
-        [](CpuContext& ctx, MemoryManager& /*mem*/) {
-            ctx.rax = static_cast<u64>(-1);
+        [](CpuContext& ctx, MemoryManager& mem) {
+            ctx.rax = static_cast<u64>(static_cast<i64>(
+                fios_archive_mount(mem, "sceFiosArchiveMountSync", ctx.rsi, ctx.rdx, ctx.rcx)));
+        });
+
+    // SceFiosOp sceFiosArchiveMount(attr, pFH, path, mountPoint, SceFiosBuffer, params)
+    // NID: 0xA4853CBBA56C2CCF. The buffer arrives by value in r8/r9; unused.
+    register_symbol(0xA4853CBBA56C2CCFULL, "sceFiosArchiveMount", "libSceFios2",
+        [](CpuContext& ctx, MemoryManager& mem) {
+            const GuestAddr attr = ctx.rdi;
+            const i32 err = fios_archive_mount(mem, "sceFiosArchiveMount", ctx.rsi, ctx.rdx, ctx.rcx);
+            const u64 op = s_next_fios_op++;
+            s_fios_ops[op] = FiosOp{ .error = err };
+            fios_complete_op(mem, "sceFiosArchiveMount", attr, op, err);
+            ctx.rax = op;
+        });
+
+    static auto fios_archive_unmount = [](const char* tag, i32 fh) -> i32 {
+        std::lock_guard<std::mutex> lock(s_fios_mount_mtx);
+        const auto it = std::find_if(s_fios_mounts.begin(), s_fios_mounts.end(),
+                                     [fh](const FiosMount& m) { return m.fh == fh; });
+        const bool found = it != s_fios_mounts.end();
+        if (found) s_fios_mounts.erase(it);
+        std::fprintf(stderr, "[FIOS2] %s(fh=%d) -> %s\n", tag, fh, found ? "OK" : "unknown handle");
+        return found ? SCE_OK : kFiosArchiveError;
+    };
+
+    // int sceFiosArchiveUnmountSync(attr, SceFiosFH fh). NID: 0xCB2E82EE4EC53D96.
+    register_symbol(0xCB2E82EE4EC53D96ULL, "sceFiosArchiveUnmountSync", "libSceFios2",
+        [](CpuContext& ctx, MemoryManager&) {
+            ctx.rax = static_cast<u64>(static_cast<i64>(
+                fios_archive_unmount("sceFiosArchiveUnmountSync", static_cast<i32>(ctx.rsi))));
+        });
+
+    // SceFiosOp sceFiosArchiveUnmount(attr, SceFiosFH fh). NID: 0x61F4C1054E6738D4.
+    register_symbol(0x61F4C1054E6738D4ULL, "sceFiosArchiveUnmount", "libSceFios2",
+        [](CpuContext& ctx, MemoryManager& mem) {
+            const i32 err = fios_archive_unmount("sceFiosArchiveUnmount", static_cast<i32>(ctx.rsi));
+            const u64 op = s_next_fios_op++;
+            s_fios_ops[op] = FiosOp{ .error = err };
+            fios_complete_op(mem, "sceFiosArchiveUnmount", ctx.rdi, op, err);
+            ctx.rax = op;
         });
 
     // sceFiosFileRead(int profile, const char* path, void* buf, size_t size, ...)
@@ -6234,18 +6708,24 @@ void NidRegistry::register_default_libraries() {
     //   0xF8546F2A49D48F52 -> sceFiosOpGetActualCount   (returns -1: no ops)
     //   0x186AAE70BF45F982 -> sceFiosDHOpenSync         (returns -1)
     //   0xB8292024EAD850BE -> sceFiosDHOpen             (returns buffer size)
+    // SceFiosSize sceFiosOpGetActualCount(SceFiosOp op): bytes the op
+    // transferred, or -1 for an op this runtime never issued.
     register_symbol(0xF8546F2A49D48F52ULL, "sceFiosOpGetActualCount", "libSceFios2",
         [](CpuContext& ctx, MemoryManager& /*mem*/) {
-            ctx.rax = static_cast<u64>(-1);
+            const auto it = s_fios_ops.find(ctx.rdi);
+            const i64 n = (it == s_fios_ops.end()) ? -1 : it->second.actual;
+            std::fprintf(stderr, "[FIOS2] sceFiosOpGetActualCount(op=0x%llx) -> %lld\n",
+                         (unsigned long long)ctx.rdi, (long long)n);
+            ctx.rax = static_cast<u64>(n);
         });
     register_symbol(0x186AAE70BF45F982ULL, "sceFiosDHOpenSync", "libSceFios2",
         [](CpuContext& ctx, MemoryManager& /*mem*/) {
             ctx.rax = static_cast<u64>(-1);
         });
+    // SceFiosOp sceFiosDHOpen(attr, SceFiosDH*, path, SceFiosBuffer): directory
+    // handles are not supported, so it fails like sceFiosDHOpenSync, via an op.
     register_symbol(0xB8292024EAD850BEULL, "sceFiosDHOpen", "libSceFios2",
-        [](CpuContext& ctx, MemoryManager& /*mem*/) {
-            ctx.rax = 0x10000;
-        });
+        [](CpuContext& ctx, MemoryManager& mem) { fios_finish_async(ctx, mem, "sceFiosDHOpen", -1); });
 
     // =========================================================================
     // =========================================================================
@@ -7575,7 +8055,6 @@ void NidRegistry::register_default_libraries() {
     };
     static constexpr SyncStub kSyncStubs[] = {
         {0x2AE3AE0F9F21AA7EULL, "malloc_stats_fast", "libSceLibcInternal"},
-        {0xA4EF7A4F0CCE9B91ULL, "sceKernelGetDirectMemorySize", "libkernel"},
         // sceKernelGetProcessTimeCounterFrequency has a real handler: as a
         // sync stub it returned 0, and Unity divides by it to get seconds.
         {0xFE99E3DFFEDAE900ULL, "sceKernelSyncStub", "libkernel"}, // FMOD / pad init helper
@@ -8231,15 +8710,109 @@ void NidRegistry::register_default_libraries() {
             ctx.rax = SCE_OK;
         });
 
-    // sceGnmMapComputeQueue(uint32_t* vqueue, uint32_t pipe, uint32_t queue, ...) — tag 29oKvKXzEZo.
-    // NID: 0xDBDA0ABCA5F3119AULL
+    // Compute queues. A game maps a ring of PM4 packets (usually INDIRECT_BUFFER
+    // packets pointing at its compute command buffers), writes packets into it
+    // and rings the doorbell with the new write offset. The doorbell runs the
+    // packets between the read and write offsets on the PM4 translator, like a
+    // graphics submit, so RELEASE_MEM / WRITE_DATA labels the game polls get
+    // written. inFAMOUS Second Son waits on such a label right after its first
+    // sceGnmDingDong (`while (label < target) delay_us(50)` at 0x1695b0).
+    struct ComputeQueue {
+        GuestAddr ring{0};
+        u32 size_dw{0};
+        GuestAddr read_ptr{0};
+        u32 rptr_dw{0};
+    };
+    static std::mutex s_compute_q_mtx;
+    static std::vector<ComputeQueue> s_compute_queues;
+
+    // int sceGnmMapComputeQueue(u32 pipeId, u32 queueId, void* ringBase,
+    //                           u32 ringSizeInDw, void* readPtrAddr) -> vqueue id
+    // NID: 0xDBDA0ABCA5F3119AULL (tag 29oKvKXzEZo). Signature checked against
+    // inFAMOUS Second Son's wrapper at 0x63b830, which stores a non-negative
+    // result as the queue id and treats a negative one as an error.
     register_symbol(0xDBDA0ABCA5F3119AULL, "sceGnmMapComputeQueue", "libSceGnmDriver",
         [](CpuContext& ctx, MemoryManager& mem) {
-            const GuestAddr vqueue_ptr = ctx.rdi;
-            if (vqueue_ptr > 0x1000 && mem.is_valid_address(vqueue_ptr, sizeof(u32))) {
-                mem.write_value(vqueue_ptr, static_cast<u32>(1));
+            // The old stub took rdi as a vqueue out-pointer; keep answering a
+            // caller that really passes one. Pipe ids are 0..6.
+            if (ctx.rdi > 0x1000 && mem.is_valid_address(ctx.rdi, sizeof(u32))) {
+                mem.write_value(ctx.rdi, static_cast<u32>(1));
+                ctx.rax = SCE_OK;
+                return;
             }
-            ctx.rax = SCE_OK;
+            ComputeQueue q;
+            q.ring = ctx.rdx;
+            q.size_dw = static_cast<u32>(ctx.rcx);
+            q.read_ptr = ctx.r8;
+            if (q.read_ptr > 0x1000 && mem.is_valid_address(q.read_ptr, sizeof(u32))) {
+                mem.write_value(q.read_ptr, static_cast<u32>(0));
+            }
+            u32 id = 0;
+            {
+                std::lock_guard<std::mutex> lock(s_compute_q_mtx);
+                s_compute_queues.push_back(q);
+                id = static_cast<u32>(s_compute_queues.size());  // 1-based
+            }
+            std::fprintf(stderr, "[Gnm] sceGnmMapComputeQueue(pipe=%u, queue=%u, ring=0x%llx, size=%u dw, rptr=0x%llx) -> vqueue %u\n",
+                         static_cast<u32>(ctx.rdi), static_cast<u32>(ctx.rsi),
+                         (unsigned long long)q.ring, q.size_dw, (unsigned long long)q.read_ptr, id);
+            ctx.rax = id;
+        });
+
+    // void sceGnmDingDong(u32 vqueueId, u32 nextStartOffsetInDw)
+    // NID: 0x6D7E486D1BC40979ULL ("bX5IbRvECXk")
+    register_symbol(0x6D7E486D1BC40979ULL, "sceGnmDingDong", "libSceGnmDriver",
+        [](CpuContext& ctx, MemoryManager& mem) {
+            const u32 id = static_cast<u32>(ctx.rdi);
+            const u32 next_dw = static_cast<u32>(ctx.rsi);
+            ComputeQueue q;
+            {
+                std::lock_guard<std::mutex> lock(s_compute_q_mtx);
+                if (id == 0 || id > s_compute_queues.size()) {
+                    std::fprintf(stderr, "[Gnm] sceGnmDingDong: unknown vqueue %u\n", id);
+                    ctx.rax = 0;
+                    return;
+                }
+                q = s_compute_queues[id - 1];
+            }
+            if (q.size_dw == 0 || next_dw > q.size_dw) {
+                std::fprintf(stderr, "[Gnm] sceGnmDingDong(vqueue=%u): offset %u outside ring of %u dw\n",
+                             id, next_dw, q.size_dw);
+                ctx.rax = 0;
+                return;
+            }
+            // Packets between the read and write offsets; the write offset may
+            // have wrapped past the end of the ring.
+            auto run = [&](u32 from_dw, u32 to_dw) {
+                if (to_dw <= from_dw || !g_pm4_translator) return;
+                const GuestAddr addr = q.ring + GuestAddr{from_dw} * 4;
+                const usize bytes = usize{to_dw - from_dw} * 4;
+                if (!mem.is_valid_address(addr, bytes)) return;
+                g_pm4_translator->set_memory_manager(&mem);
+                const usize pkts = g_pm4_translator->execute_command_buffer(addr, bytes);
+                g_pm4_translator->flush_gpu_work();   // its end-of-pipe labels land on completion
+                PM4_LOG("[Gnm] DingDong vqueue %u: ran %zu packets at 0x%llx (%zu bytes)\n",
+                        id, pkts, (unsigned long long)addr, bytes);
+            };
+            if (next_dw >= q.rptr_dw) {
+                run(q.rptr_dw, next_dw);
+            } else {
+                run(q.rptr_dw, q.size_dw);
+                run(0, next_dw);
+            }
+            {
+                std::lock_guard<std::mutex> lock(s_compute_q_mtx);
+                s_compute_queues[id - 1].rptr_dw = next_dw;
+            }
+            if (q.read_ptr > 0x1000 && mem.is_valid_address(q.read_ptr, sizeof(u32))) {
+                mem.write_value(q.read_ptr, next_dw);
+            }
+            static std::atomic<u32> s_logged{0};
+            if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                std::fprintf(stderr, "[Gnm] sceGnmDingDong(vqueue=%u, next=%u dw)%s\n", id, next_dw,
+                             g_pm4_translator ? "" : " (no PM4 translator: packets not run)");
+            }
+            ctx.rax = 0;
         });
 
     // =========================================================================
@@ -11574,6 +12147,189 @@ static void register_np_offline(NidRegistry& reg) {
                 mem.write_value(ctx.rdi + 4, static_cast<i32>(0));
                 mem.write_value(ctx.rdi + 8, static_cast<i32>(1)); // SCE_SAVE_DATA_DIALOG_BUTTON_ID_OK
             }
+            ctx.rax = SCE_OK;
+        });
+}
+
+// libSceVideodec: the PS4's hardware H.264 decoder, served by H264Decoder
+// (VideoToolbox). Structures, as the game fills them:
+//   SceVideodecConfigInfo (0x28): thisSize, codecType u32 (0 = AVC), profile,
+//     maxLevel, maxFrameWidth +0x14, maxFrameHeight +0x18, maxDpbFrameCount,
+//     flags u64 +0x20.
+//   SceVideodecResourceInfo (0x38): thisSize, cpuMemorySize +0x08, pCpuMemory,
+//     cpuGpuMemorySize +0x18, pCpuGpuMemory, maxFrameBufferSize +0x28,
+//     frameBufferAlignment u32 +0x30.
+//   SceVideodecCtrl (0x18): thisSize, handle +0x08, version +0x10.
+//   SceVideodecInputData (0x30): thisSize, pAuData +0x08, auSize +0x10,
+//     ptsData +0x18, dtsData +0x20, attachedData +0x28.
+//   SceVideodecFrameBuffer (0x18): thisSize, pFrameBuffer +0x08, frameBufferSize.
+//   SceVideodecPictureInfo (0x70 for AVC): thisSize, isValid u32 +0x08,
+//     codecType +0x0c, frameWidth +0x10, framePitch +0x14, frameHeight +0x18,
+//     isErrorPic +0x1c, ptsData u64 +0x20, attachedData +0x28, codec info.
+// Frames are written as NV12, pitch == width, chroma right after luma.
+// inFAMOUS Second Son sizes each buffer as width * height * 3 / 2 and reads
+// frameWidth/frameHeight back; it ends a movie with Flush until !isValid.
+static void register_videodec(NidRegistry& reg) {
+    // Error codes are not verified against firmware; the game only tests != 0.
+    constexpr u64 kVideodecErrorArg = 0x80C10000ULL;
+    constexpr u64 kVideodecErrorHandle = 0x80C10003ULL;
+    static std::mutex s_mtx;
+    static std::unordered_map<u64, std::unique_ptr<H264Decoder>> s_decoders;
+    static u64 s_next_handle = 0x7DEC0001ULL;
+    static std::atomic<u32> s_log_budget{24};
+
+    auto lookup = [](MemoryManager& mem, GuestAddr ctrl) -> H264Decoder* {
+        u64 handle = 0;
+        if (ctrl == 0 || !mem.read_value(ctrl + 0x08, handle)) return nullptr;
+        auto it = s_decoders.find(handle);
+        return it == s_decoders.end() ? nullptr : it->second.get();
+    };
+
+    // Write the next display-order frame (if any) to the game's buffer.
+    auto emit = [](MemoryManager& mem, H264Decoder& dec, GuestAddr fb, GuestAddr pic, const char* tag) {
+        u64 pic_size = 0;
+        mem.read_value(pic, pic_size);
+        const usize clear = std::clamp<u64>(pic_size, 0x30, 0x70) - 8;
+        mem.zero_memory(pic + 8, clear);
+        H264Frame f;
+        if (!dec.pop(f)) return;
+        GuestAddr buf = 0;
+        u64 buf_size = 0;
+        mem.read_value(fb + 0x08, buf);
+        mem.read_value(fb + 0x10, buf_size);
+        const usize n = std::min<usize>(f.nv12.size(), buf_size);
+        if (buf == 0 || n == 0 || !mem.write_bytes(buf, f.nv12.data(), n)) {
+            std::fprintf(stderr, "[Videodec] %s: frame buffer 0x%llx (size 0x%llx) not writable\n", tag,
+                         (unsigned long long)buf, (unsigned long long)buf_size);
+            return;
+        }
+        mem.write_value(pic + 0x08, static_cast<u32>(1));  // isValid
+        mem.write_value(pic + 0x0c, static_cast<u32>(0));  // codecType AVC
+        mem.write_value(pic + 0x10, f.width);
+        mem.write_value(pic + 0x14, f.width);              // framePitch
+        mem.write_value(pic + 0x18, f.height);
+        mem.write_value(pic + 0x1c, static_cast<u32>(n < f.nv12.size()));  // isErrorPic if clipped
+        mem.write_value(pic + 0x20, f.pts);
+        mem.write_value(pic + 0x28, f.attached);
+        if (s_log_budget.load() > 0) {
+            --s_log_budget;
+            std::fprintf(stderr, "[Videodec] %s: frame %ux%u pts=%llu -> 0x%llx (0x%zx of 0x%llx bytes)\n", tag,
+                         f.width, f.height, (unsigned long long)f.pts, (unsigned long long)buf, n,
+                         (unsigned long long)buf_size);
+        }
+    };
+
+    // int sceVideodecQueryResourceInfo(const SceVideodecConfigInfo*, SceVideodecResourceInfo*)
+    reg.register_symbol(0x95E080B1C8A97C56ULL, "sceVideodecQueryResourceInfo", "libSceVideodec",
+        [](CpuContext& ctx, MemoryManager& mem) {
+            u32 codec = 0, w = 0, h = 0;
+            if (ctx.rdi == 0 || ctx.rsi == 0 || !mem.read_value(ctx.rdi + 0x08, codec) ||
+                !mem.read_value(ctx.rdi + 0x14, w) || !mem.read_value(ctx.rdi + 0x18, h) || codec != 0) {
+                ctx.rax = kVideodecErrorArg;
+                return;
+            }
+            // The decoding happens on the host, so the game's memory only has
+            // to exist. The frame size is what the hardware would need.
+            const u64 frame = ((static_cast<u64>(w) * ((h + 15) & ~15u) * 3 / 2) + 0xffff) & ~0xffffULL;
+            mem.write_value(ctx.rsi + 0x08, static_cast<u64>(0x10000));  // cpuMemorySize
+            mem.write_value(ctx.rsi + 0x10, static_cast<u64>(0));
+            mem.write_value(ctx.rsi + 0x18, static_cast<u64>(0x10000));  // cpuGpuMemorySize
+            mem.write_value(ctx.rsi + 0x20, static_cast<u64>(0));
+            mem.write_value(ctx.rsi + 0x28, frame);                       // maxFrameBufferSize
+            mem.write_value(ctx.rsi + 0x30, static_cast<u32>(0x100));     // frameBufferAlignment
+            std::fprintf(stderr, "[Videodec] sceVideodecQueryResourceInfo(%ux%u) -> frame 0x%llx\n", w, h,
+                         (unsigned long long)frame);
+            ctx.rax = SCE_OK;
+        });
+
+    // int sceVideodecCreateDecoder(const SceVideodecConfigInfo*, const SceVideodecResourceInfo*, SceVideodecCtrl*)
+    reg.register_symbol(0xAA48118B01F285E5ULL, "sceVideodecCreateDecoder", "libSceVideodec",
+        [](CpuContext& ctx, MemoryManager& mem) {
+            if (ctx.rdx == 0) {
+                ctx.rax = kVideodecErrorArg;
+                return;
+            }
+            std::lock_guard lk(s_mtx);
+            const u64 handle = s_next_handle++;
+            s_decoders[handle] = std::make_unique<H264Decoder>();
+            mem.write_value(ctx.rdx + 0x08, handle);
+            mem.write_value(ctx.rdx + 0x10, static_cast<u64>(0x00010000));  // version
+            std::fprintf(stderr, "[Videodec] sceVideodecCreateDecoder -> handle 0x%llx\n",
+                         (unsigned long long)handle);
+            ctx.rax = SCE_OK;
+        });
+
+    // int sceVideodecDecode(SceVideodecCtrl*, const SceVideodecInputData*,
+    //                       SceVideodecFrameBuffer*, SceVideodecPictureInfo*)
+    reg.register_symbol(0xAB45B9189328BCCBULL, "sceVideodecDecode", "libSceVideodec",
+        [lookup, emit](CpuContext& ctx, MemoryManager& mem) {
+            std::lock_guard lk(s_mtx);
+            H264Decoder* dec = lookup(mem, ctx.rdi);
+            if (!dec) {
+                ctx.rax = kVideodecErrorHandle;
+                return;
+            }
+            GuestAddr au = 0;
+            u64 au_size = 0, pts = 0, attached = 0;
+            if (ctx.rsi == 0 || ctx.rdx == 0 || ctx.rcx == 0 || !mem.read_value(ctx.rsi + 0x08, au) ||
+                !mem.read_value(ctx.rsi + 0x10, au_size) || !mem.read_value(ctx.rsi + 0x18, pts) ||
+                !mem.read_value(ctx.rsi + 0x28, attached)) {
+                ctx.rax = kVideodecErrorArg;
+                return;
+            }
+            const u8* data = au_size && mem.is_valid_address(au, au_size)
+                                 ? static_cast<const u8*>(mem.to_host_ptr(au, au_size)) : nullptr;
+            if (au_size && !data) {
+                ctx.rax = kVideodecErrorArg;
+                return;
+            }
+            dec->feed(data, au_size, pts, attached);
+            emit(mem, *dec, ctx.rdx, ctx.rcx, "decode");
+            ctx.rax = SCE_OK;
+        });
+
+    // int sceVideodecFlush(SceVideodecCtrl*, SceVideodecFrameBuffer*, SceVideodecPictureInfo*)
+    // Called until it returns a picture with isValid == 0.
+    reg.register_symbol(0x8DE8A02E529DA792ULL, "sceVideodecFlush", "libSceVideodec",
+        [lookup, emit](CpuContext& ctx, MemoryManager& mem) {
+            std::lock_guard lk(s_mtx);
+            H264Decoder* dec = lookup(mem, ctx.rdi);
+            if (!dec) {
+                ctx.rax = kVideodecErrorHandle;
+                return;
+            }
+            if (ctx.rsi == 0 || ctx.rdx == 0) {
+                ctx.rax = kVideodecErrorArg;
+                return;
+            }
+            dec->flush();
+            emit(mem, *dec, ctx.rsi, ctx.rdx, "flush");
+            ctx.rax = SCE_OK;
+        });
+
+    // int sceVideodecReset(SceVideodecCtrl*)
+    reg.register_symbol(0x7FC0200EFFF55FC0ULL, "sceVideodecReset", "libSceVideodec",
+        [lookup](CpuContext& ctx, MemoryManager& mem) {
+            std::lock_guard lk(s_mtx);
+            H264Decoder* dec = lookup(mem, ctx.rdi);
+            if (!dec) {
+                ctx.rax = kVideodecErrorHandle;
+                return;
+            }
+            dec->reset();
+            ctx.rax = SCE_OK;
+        });
+
+    // int sceVideodecDeleteDecoder(SceVideodecCtrl*)
+    reg.register_symbol(0x534929185D5C97DDULL, "sceVideodecDeleteDecoder", "libSceVideodec",
+        [](CpuContext& ctx, MemoryManager& mem) {
+            std::lock_guard lk(s_mtx);
+            u64 handle = 0;
+            if (ctx.rdi == 0 || !mem.read_value(ctx.rdi + 0x08, handle) || s_decoders.erase(handle) == 0) {
+                ctx.rax = kVideodecErrorHandle;
+                return;
+            }
+            std::fprintf(stderr, "[Videodec] sceVideodecDeleteDecoder(0x%llx)\n", (unsigned long long)handle);
             ctx.rax = SCE_OK;
         });
 }
